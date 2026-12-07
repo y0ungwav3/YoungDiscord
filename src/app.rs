@@ -4,13 +4,16 @@ use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::discord::gateway::ClientCommand;
-use crate::discord::model::{Channel, GuildInfo, Message, User};
+use crate::discord::model::{Channel, GuildInfo, Member, Message, User};
 
 #[derive(Debug, Clone)]
 pub struct Guild {
     pub id: String,
     pub name: String,
+    pub icon: Option<String>,
     pub channels: Vec<Channel>,
+    pub members: Vec<Member>,
+    pub members_loaded: bool,
     pub loaded: bool,
 }
 
@@ -32,6 +35,10 @@ pub enum AppEvent {
     Channels {
         guild_id: String,
         channels: Vec<Channel>,
+    },
+    Members {
+        guild_id: String,
+        members: Vec<Member>,
     },
     History {
         channel_id: String,
@@ -146,6 +153,7 @@ impl App {
         self.history_exhausted = false;
         self.typing = None;
         self.ensure_channels(tx);
+        self.ensure_members(tx);
         self.persist_selection();
     }
 
@@ -216,7 +224,10 @@ impl App {
                         Guild {
                             id: "@me".into(),
                             name: "Direct Messages".into(),
+                            icon: None,
                             channels,
+                            members: Vec::new(),
+                            members_loaded: true,
                             loaded: true,
                         },
                     );
@@ -249,6 +260,12 @@ impl App {
                     self.channel_idx = preferred.unwrap_or(0);
                     self.current_channel = None;
                     self.open_selected(tx);
+                }
+            }
+            AppEvent::Members { guild_id, members } => {
+                if let Some(guild) = self.guilds.iter_mut().find(|guild| guild.id == guild_id) {
+                    guild.members = members;
+                    guild.members_loaded = true;
                 }
             }
             AppEvent::History {
@@ -361,12 +378,16 @@ impl App {
             if let Some(existing) = self.guilds.iter().find(|guild| guild.id == info.id) {
                 let mut guild = existing.clone();
                 guild.name = info.name;
+                guild.icon = info.icon;
                 merged.push(guild);
             } else {
                 merged.push(Guild {
                     id: info.id,
                     name: info.name,
+                    icon: info.icon,
                     channels: Vec::new(),
+                    members: Vec::new(),
+                    members_loaded: false,
                     loaded: false,
                 });
             }
@@ -392,6 +413,19 @@ impl App {
             .unwrap_or(0);
 
         self.ensure_channels(tx);
+    }
+
+    fn ensure_members(&mut self, tx: &UnboundedSender<ClientCommand>) {
+        let Some(guild) = self.guilds.get_mut(self.guild_idx) else {
+            return;
+        };
+        if guild.id == "@me" || guild.members_loaded {
+            return;
+        }
+        guild.members_loaded = true;
+        let _ = tx.send(ClientCommand::FetchMembers {
+            guild_id: guild.id.clone(),
+        });
     }
 
     fn ensure_channels(&mut self, tx: &UnboundedSender<ClientCommand>) {

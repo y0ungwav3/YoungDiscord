@@ -65,6 +65,12 @@ Copy-Item config.example.toml config.toml
 Если токен начинается с `Bot `, флаг `--bot` подставляется автоматически.
 В release-сборке консольное окно скрыто; лог пишется в `%TEMP%\youngdiscord.log`.
 
+CLI-флаг `--demo` открывает интерфейс с тестовыми данными, без входа:
+
+```powershell
+.\target\release\youngdiscord.exe --demo
+```
+
 ## Управление
 
 | Действие | Как |
@@ -78,6 +84,10 @@ Copy-Item config.example.toml config.toml
 ## Что реализовано
 
 - GUI на egui 0.38: тёмная тема, панели серверов/каналов, чат, композер, статус-бар;
+- аватары с инициалами, группировка сообщений одного автора, разделители дней;
+- настоящие аватарки и иконки серверов с CDN Discord, панель участников;
+- markdown в сообщениях: **жирный**, *курсив*, подчёркивание, зачёркивание, `код`, ссылки;
+- шрифт Segoe UI с настоящим bold, палитра и раскладка как в Discord;
 - экран входа: токен или **QR-код** (remote auth), сохранение в системный keyring;
 - Gateway v10: HELLO, IDENTIFY, RESUME, heartbeat, переподключение с backoff;
 - кэш сессии (`%APPDATA%\youngdiscord\session.json`) для быстрого RESUME;

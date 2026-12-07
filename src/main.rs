@@ -22,6 +22,7 @@ fn main() -> eframe::Result {
             None
         }
     };
+    let demo = std::env::args().any(|arg| arg == "--demo");
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -44,7 +45,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             Ok(Box::new(gui::Gui::new(
-                cc, config, handle, ui_tx, ui_rx,
+                cc, config, demo, handle, ui_tx, ui_rx,
             )))
         }),
     );

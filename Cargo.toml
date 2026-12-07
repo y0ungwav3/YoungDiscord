@@ -10,6 +10,7 @@ anyhow = "1"
 base64 = "0.22"
 chrono = "0.4"
 eframe = "0.38"
+egui_extras = { version = "0.38", features = ["http", "image"] }
 futures-util = "0.3"
 keyring = { version = "4", features = ["v1"] }
 open = "5"

@@ -7,6 +7,8 @@ pub struct User {
     #[serde(default)]
     pub global_name: Option<String>,
     #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
     pub discriminator: Option<String>,
     #[serde(default)]
     pub bot: bool,
@@ -35,6 +37,24 @@ impl User {
 pub struct GuildInfo {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Member {
+    pub user: User,
+    #[serde(default)]
+    pub nick: Option<String>,
+}
+
+impl Member {
+    pub fn display_name(&self) -> String {
+        self.nick
+            .clone()
+            .filter(|nick| !nick.is_empty())
+            .unwrap_or_else(|| self.user.display_name())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

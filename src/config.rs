@@ -39,6 +39,7 @@ pub fn try_load() -> Result<Option<Config>> {
             "--bot" => is_bot = true,
             "--save-token" => save_token = true,
             "--forget-token" => forget_token = true,
+            "--demo" => {}
             "-h" | "--help" => {
                 print_help();
                 std::process::exit(0);
@@ -169,6 +170,7 @@ fn help_text() -> String {
          \x20 --save-token     store the resolved token in the system keyring\n\
          \x20 --forget-token   remove the token from the system keyring\n\
          \x20 --bot            use the bot authorization scheme\n\
+         \x20 --demo           preview the UI with sample data (no login)\n\
          \n\
          Config file format:\n\
          \x20 token = \"your-token-here\"\n\

@@ -27,6 +27,7 @@ type WsStream = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 pub enum ClientCommand {
     FetchGuilds,
     FetchChannels { guild_id: String },
+    FetchMembers { guild_id: String },
     FetchMessages { channel_id: String },
     FetchOlder { channel_id: String, before: String },
     SendMessage { channel_id: String, content: String },
@@ -481,6 +482,20 @@ fn handle_command(command: ClientCommand, rest: &Rest, ui_tx: &UnboundedSender<A
                     let _ = ui_tx.send(AppEvent::Error(format!("channels: {err:#}")));
                 }
             },
+            ClientCommand::FetchMembers { guild_id } => {
+                match rest.guild_members(&guild_id, 100).await {
+                    Ok(members) => {
+                        let _ = ui_tx.send(AppEvent::Members { guild_id, members });
+                    }
+                    Err(err) => {
+                        debug::log(&format!("members: {err:#}"));
+                        let _ = ui_tx.send(AppEvent::Members {
+                            guild_id,
+                            members: Vec::new(),
+                        });
+                    }
+                }
+            }
             ClientCommand::FetchMessages { channel_id } => {
                 match rest.channel_messages(&channel_id, 50).await {
                     Ok(mut messages) => {

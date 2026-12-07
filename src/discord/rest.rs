@@ -117,6 +117,16 @@ impl Rest {
         Self::json(self.request(Method::GET, &format!("/guilds/{guild_id}/channels"))).await
     }
 
+    pub async fn guild_members(&self, guild_id: &str, limit: u16) -> Result<Vec<super::model::Member>> {
+        Self::json(
+            self.request(
+                Method::GET,
+                &format!("/guilds/{guild_id}/members?limit={limit}"),
+            ),
+        )
+        .await
+    }
+
     /// Returns messages newest-first, exactly as the API does.
     pub async fn channel_messages(&self, channel_id: &str, limit: u16) -> Result<Vec<Message>> {
         Self::json(
