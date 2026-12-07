@@ -154,12 +154,45 @@ impl Rest {
         .await
     }
 
-    pub async fn send_message(&self, channel_id: &str, content: &str) -> Result<Message> {
+    pub async fn send_message(
+        &self,
+        channel_id: &str,
+        content: &str,
+        reply_to: Option<&str>,
+    ) -> Result<Message> {
+        let mut body = serde_json::json!({ "content": content });
+        if let Some(message_id) = reply_to {
+            body["message_reference"] = serde_json::json!({
+                "message_id": message_id,
+                "channel_id": channel_id,
+            });
+            body["allowed_mentions"] = serde_json::json!({ "replied_user": false });
+        }
+
         Self::json(
             self.request(Method::POST, &format!("/channels/{channel_id}/messages"))
-                .json(&serde_json::json!({ "content": content })),
+                .json(&body),
         )
         .await
+    }
+
+    pub async fn delete_message(&self, channel_id: &str, message_id: &str) -> Result<()> {
+        let response = self
+            .request(
+                Method::DELETE,
+                &format!("/channels/{channel_id}/messages/{message_id}"),
+            )
+            .send()
+            .await
+            .context("delete request to Discord failed")?;
+
+        if response.status().is_success() {
+            return Ok(());
+        }
+
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        Err(anyhow!("Discord API returned {status}: {}", truncate(&body, 300)))
     }
 }
 

@@ -165,7 +165,12 @@ impl App {
         self.open_selected(tx);
     }
 
-    pub fn send(&mut self, content: &str, tx: &UnboundedSender<ClientCommand>) {
+    pub fn send(
+        &mut self,
+        content: &str,
+        reply_to: Option<String>,
+        tx: &UnboundedSender<ClientCommand>,
+    ) {
         let content = content.trim_end();
         if content.is_empty() {
             return;
@@ -176,6 +181,7 @@ impl App {
         let _ = tx.send(ClientCommand::SendMessage {
             channel_id,
             content: content.to_string(),
+            reply_to,
         });
     }
 

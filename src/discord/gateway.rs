@@ -30,7 +30,15 @@ pub enum ClientCommand {
     FetchMembers { guild_id: String },
     FetchMessages { channel_id: String },
     FetchOlder { channel_id: String, before: String },
-    SendMessage { channel_id: String, content: String },
+    SendMessage {
+        channel_id: String,
+        content: String,
+        reply_to: Option<String>,
+    },
+    DeleteMessage {
+        channel_id: String,
+        message_id: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -526,16 +534,35 @@ fn handle_command(command: ClientCommand, rest: &Rest, ui_tx: &UnboundedSender<A
                     }
                 }
             }
-            ClientCommand::SendMessage { channel_id, content } => {
-                match rest.send_message(&channel_id, &content).await {
-                    Ok(message) => {
-                        let _ = ui_tx.send(AppEvent::Message(message));
-                    }
-                    Err(err) => {
-                        let _ = ui_tx.send(AppEvent::Error(format!("send: {err:#}")));
-                    }
+            ClientCommand::SendMessage {
+                channel_id,
+                content,
+                reply_to,
+            } => match rest
+                .send_message(&channel_id, &content, reply_to.as_deref())
+                .await
+            {
+                Ok(message) => {
+                    let _ = ui_tx.send(AppEvent::Message(message));
                 }
-            }
+                Err(err) => {
+                    let _ = ui_tx.send(AppEvent::Error(format!("send: {err:#}")));
+                }
+            },
+            ClientCommand::DeleteMessage {
+                channel_id,
+                message_id,
+            } => match rest.delete_message(&channel_id, &message_id).await {
+                Ok(()) => {
+                    let _ = ui_tx.send(AppEvent::MessageDelete {
+                        channel_id,
+                        message_id,
+                    });
+                }
+                Err(err) => {
+                    let _ = ui_tx.send(AppEvent::Error(format!("delete: {err:#}")));
+                }
+            },
         }
     });
 }

@@ -1,5 +1,7 @@
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use anyhow::Context;
 use chrono::{DateTime, Local, NaiveDate};
 use eframe::egui::{self, Align2, FontId, Stroke};
 use tokio::runtime::Handle;
@@ -40,6 +42,29 @@ const AUTHOR_COLORS: [egui::Color32; 8] = [
     egui::Color32::from_rgb(235, 110, 190),
 ];
 
+struct ReplyTarget {
+    message_id: String,
+    author: String,
+    snippet: String,
+}
+
+enum ChatAction {
+    Reply(ReplyTarget),
+    Copy(String),
+    Delete { message_id: String },
+}
+
+enum ImageLoad {
+    Loaded {
+        url: String,
+        image: egui::ColorImage,
+    },
+    Failed {
+        url: String,
+        error: String,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoginMode {
     Token,
@@ -61,6 +86,11 @@ pub struct Gui {
     qr_image: Option<Vec<Vec<bool>>>,
     qr_status: String,
     qr_rx: Option<UnboundedReceiver<RemoteAuthEvent>>,
+    reply_to: Option<ReplyTarget>,
+    images: HashMap<String, egui::TextureHandle>,
+    image_pending: HashSet<String>,
+    image_tx: UnboundedSender<ImageLoad>,
+    image_rx: UnboundedReceiver<ImageLoad>,
 }
 
 impl Gui {
@@ -72,12 +102,11 @@ impl Gui {
         ui_tx: UnboundedSender<AppEvent>,
         ui_rx: UnboundedReceiver<AppEvent>,
     ) -> Self {
-        egui_extras::install_image_loaders(&cc.egui_ctx);
         install_fonts(&cc.egui_ctx);
         configure_style(&cc.egui_ctx);
 
-        let mut gui = Self {
-            app: None,
+        let (image_tx, image_rx) = mpsc::unbounded_channel();
+        let mut gui = Self {            app: None,
             cmd_tx: None,
             ui_tx,
             ui_rx,
@@ -91,10 +120,20 @@ impl Gui {
             qr_image: None,
             qr_status: String::new(),
             qr_rx: None,
+            reply_to: None,
+            images: HashMap::new(),
+            image_pending: HashSet::new(),
+            image_tx,
+            image_rx,
         };
 
         if demo {
             gui.app = Some(demo_app());
+            gui.reply_to = Some(ReplyTarget {
+                message_id: "m1".into(),
+                author: "Алиса".into(),
+                snippet: "Привет! Как тебе YoungDiscord?".into(),
+            });
         } else if let Some(config) = config {
             gui.start(config);
         }
@@ -135,8 +174,31 @@ impl Gui {
         self.start(Config { token, is_bot });
     }
 
-    fn drain_events(&mut self) {
-        while let Ok(event) = self.ui_rx.try_recv() {
+    fn drain_images(&mut self, ctx: &egui::Context) {
+        let mut loaded = Vec::new();
+        while let Ok(message) = self.image_rx.try_recv() {
+            loaded.push(message);
+        }
+
+        for message in loaded {
+            match message {
+                ImageLoad::Loaded { url, image } => {
+                    let texture = ctx.load_texture(
+                        format!("image:{url}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.images.insert(url.clone(), texture);
+                    self.image_pending.remove(&url);
+                }
+                ImageLoad::Failed { url, error } => {
+                    crate::debug::log(&format!("image {url}: {error}"));
+                }
+            }
+        }
+    }
+
+    fn drain_events(&mut self) {        while let Ok(event) = self.ui_rx.try_recv() {
             let Some(app) = self.app.as_mut() else {
                 continue;
             };
@@ -236,8 +298,9 @@ impl Gui {
                     .inner_margin(egui::Margin::symmetric(16, 0)),
             )
             .show(ui, |ui| self.chat_header(ui));
+        let composer_height = if self.reply_to.is_some() { 92.0 } else { 68.0 };
         egui::Panel::bottom("composer")
-            .exact_size(68.0)
+            .exact_size(composer_height)
             .frame(
                 egui::Frame::default()
                     .fill(CHAT_BG)
@@ -322,8 +385,35 @@ impl Gui {
             (app.current_channel.is_some(), app.current_channel_name())
         };
         let mut do_send = false;
+        let mut clear_reply = false;
 
-        ui.add_space(10.0);
+        ui.add_space(6.0);
+        if let Some(reply) = &self.reply_to {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Ответ {}", reply.author))
+                        .small()
+                        .color(TEXT),
+                );
+                ui.label(
+                    egui::RichText::new(&reply.snippet)
+                        .small()
+                        .color(MUTED),
+                );
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if ui.small_button("×").on_hover_text("Отменить ответ").clicked() {
+                            clear_reply = true;
+                        }
+                    },
+                );
+            });
+        }
+        if clear_reply {
+            self.reply_to = None;
+        }
+
         egui::Frame::default()
             .fill(INPUT_BG)
             .corner_radius(egui::CornerRadius::same(8))
@@ -356,11 +446,13 @@ impl Gui {
 
         if do_send {
             let content = std::mem::take(&mut self.input);
+            let reply_id = self.reply_to.as_ref().map(|reply| reply.message_id.clone());
             if let Some(app) = self.app.as_mut() {
                 if let Some(tx) = self.cmd_tx.as_ref() {
-                    app.send(&content, tx);
+                    app.send(&content, reply_id, tx);
                 }
             }
+            self.reply_to = None;
             self.focus_input = true;
             ui.ctx().request_repaint();
         }
@@ -445,6 +537,7 @@ impl Gui {
             let tx = self.cmd_tx.clone();
             if let (Some(app), Some(tx)) = (self.app.as_mut(), tx.as_ref()) {
                 app.select_guild(index, tx);
+                self.reply_to = None;
             }
         }
     }
@@ -536,6 +629,7 @@ impl Gui {
             if let (Some(app), Some(tx)) = (self.app.as_mut(), tx.as_ref()) {
                 app.select_channel(index, tx);
                 self.focus_input = true;
+                self.reply_to = None;
             }
         }
     }
@@ -635,6 +729,52 @@ impl Gui {
     fn chat(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
 
+        let image_urls: Vec<String> = {
+            let app = self.app.as_ref().expect("app state");
+            let unique: HashSet<String> = app
+                .messages
+                .iter()
+                .flat_map(|message| message.attachments.iter())
+                .filter(|attachment| {
+                    attachment
+                        .content_type
+                        .as_deref()
+                        .map(|kind| kind.starts_with("image/"))
+                        .unwrap_or(false)
+                        && !attachment.url.is_empty()
+                })
+                .map(|attachment| attachment.url.clone())
+                .collect();
+            unique.into_iter().collect()
+        };
+
+        for url in image_urls {
+            if self.images.contains_key(&url) || !self.image_pending.insert(url.clone()) {
+                continue;
+            }
+            let tx = self.image_tx.clone();
+            self.runtime.spawn(async move {
+                match fetch_image(&url).await {
+                    Ok(image) => {
+                        let _ = tx.send(ImageLoad::Loaded { url, image });
+                    }
+                    Err(error) => {
+                        let _ = tx.send(ImageLoad::Failed {
+                            url,
+                            error: format!("{error:#}"),
+                        });
+                    }
+                }
+            });
+        }
+
+        let mut actions = Vec::new();
+        let me = self
+            .app
+            .as_ref()
+            .and_then(|app| app.user.as_ref())
+            .map(|user| user.id.clone());
+
         let output = {
             let app = self.app.as_ref().expect("app state");
             egui::ScrollArea::vertical()
@@ -654,9 +794,37 @@ impl Gui {
                         return;
                     }
 
-                    draw_messages(ui, &app.messages);
+                    draw_messages(
+                        ui,
+                        &app.messages,
+                        me.as_deref(),
+                        &self.images,
+                        &mut actions,
+                    );
                 })
         };
+
+        for action in actions {
+            match action {
+                ChatAction::Reply(target) => {
+                    self.reply_to = Some(target);
+                    self.focus_input = true;
+                }
+                ChatAction::Copy(text) => ui.ctx().copy_text(text),
+                ChatAction::Delete { message_id } => {
+                    let channel = self
+                        .app
+                        .as_ref()
+                        .and_then(|app| app.current_channel.clone());
+                    if let (Some(channel), Some(tx)) = (channel, self.cmd_tx.as_ref()) {
+                        let _ = tx.send(ClientCommand::DeleteMessage {
+                            channel_id: channel,
+                            message_id,
+                        });
+                    }
+                }
+            }
+        }
 
         // Reaching the very top asks for the previous page.
         if output.state.clamped_offset().y <= 4.0 {
@@ -789,6 +957,7 @@ impl eframe::App for Gui {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
         self.drain_qr();
+        self.drain_images(ui.ctx());
 
         if self.app.is_none() {
             self.login_ui(ui);
@@ -800,7 +969,13 @@ impl eframe::App for Gui {
     }
 }
 
-fn draw_messages(ui: &mut egui::Ui, messages: &[Message]) {
+fn draw_messages(
+    ui: &mut egui::Ui,
+    messages: &[Message],
+    me: Option<&str>,
+    images: &HashMap<String, egui::TextureHandle>,
+    actions: &mut Vec<ChatAction>,
+) {
     let mut last_date: Option<NaiveDate> = None;
     let mut previous: Option<&Message> = None;
 
@@ -829,13 +1004,42 @@ fn draw_messages(ui: &mut egui::Ui, messages: &[Message]) {
             })
             .unwrap_or(false);
 
-        draw_message(ui, message, time, compact);
+        draw_message(ui, message, time, compact, me, images, actions);
         previous = Some(message);
     }
 }
 
 fn bold(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name("bold".into()))
+}
+
+async fn fetch_image(url: &str) -> anyhow::Result<egui::ColorImage> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent("YoungDiscord/0.2")
+            .build()
+            .expect("image http client")
+    });
+
+    let bytes = client
+        .get(url)
+        .send()
+        .await
+        .context("image request failed")?
+        .error_for_status()
+        .context("image request was rejected")?
+        .bytes()
+        .await
+        .context("could not read the image body")?;
+
+    let decoded = image::load_from_memory(&bytes).context("could not decode the image")?;
+    let rgba = decoded.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        size,
+        rgba.as_raw(),
+    ))
 }
 
 fn demo_app() -> App {
@@ -984,9 +1188,9 @@ fn demo_app() -> App {
             edited_timestamp: None,
             attachments: vec![Attachment {
                 id: "a1".into(),
-                filename: "screenshot.png".into(),
+                filename: "ferris.png".into(),
                 size: 245_760,
-                url: "https://cdn.discordapp.com/attachments/demo/screenshot.png".into(),
+                url: "https://raw.githubusercontent.com/emilk/egui/main/crates/egui/assets/ferris.png".into(),
                 content_type: Some("image/png".into()),
             }],
             embeds: vec![Embed {
@@ -1141,7 +1345,11 @@ fn draw_message(
     message: &Message,
     time: Option<DateTime<Local>>,
     compact: bool,
+    me: Option<&str>,
+    images: &HashMap<String, egui::TextureHandle>,
+    actions: &mut Vec<ChatAction>,
 ) {
+    let row_top = ui.cursor().min.y;
     ui.horizontal_top(|ui| {
         if compact {
             ui.add_space(46.0);
@@ -1218,6 +1426,58 @@ fn draw_message(
             }
 
             for attachment in &message.attachments {
+                let is_image = attachment
+                    .content_type
+                    .as_deref()
+                    .map(|kind| kind.starts_with("image/"))
+                    .unwrap_or(false);
+
+                if is_image && !attachment.url.is_empty() {
+                    if let Some(texture) = images.get(&attachment.url) {
+                        #[allow(deprecated)]
+                        let size = texture.size_vec2();
+                        let max_width = ui.available_width().min(420.0).max(80.0);
+                        let scale = (max_width / size.x.max(1.0))
+                            .min(1.0)
+                            .min(320.0 / size.y.max(1.0));
+                        let target = egui::vec2(size.x * scale, size.y * scale);
+                        let response = ui.add(
+                            egui::Image::new(egui::load::SizedTexture::new(
+                                texture.id(),
+                                target,
+                            ))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .sense(egui::Sense::click()),
+                        );
+                        if response.clicked() {
+                            let _ = open::that(&attachment.url);
+                        }
+                    } else {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width().min(420.0), 64.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(
+                            rect,
+                            6.0,
+                            egui::Color32::from_rgb(43, 45, 49),
+                        );
+                        ui.painter().text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            "загрузка изображения…",
+                            FontId::proportional(12.0),
+                            MUTED,
+                        );
+                    }
+                    ui.label(
+                        egui::RichText::new(attachment.filename.as_str())
+                            .small()
+                            .color(DIM),
+                    );
+                    continue;
+                }
+
                 let icon = match attachment.content_type.as_deref() {
                     Some(kind) if kind.starts_with("image/") => "🖼",
                     Some(kind) if kind.starts_with("video/") => "🎬",
@@ -1286,6 +1546,45 @@ fn draw_message(
                 });
             }
         });
+    });
+
+    let row_bottom = ui.cursor().min.y;
+    let rect = egui::Rect::from_min_max(
+        egui::pos2(ui.max_rect().left(), row_top),
+        egui::pos2(ui.max_rect().right(), row_bottom),
+    );
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(("message", message.id.as_str())),
+        egui::Sense::click(),
+    );
+    response.context_menu(|ui| {
+        if ui.button("Ответить").clicked() {
+            let snippet_text = if message.content.is_empty() {
+                "вложение".to_string()
+            } else {
+                snippet(&message.content, 80)
+            };
+            actions.push(ChatAction::Reply(ReplyTarget {
+                message_id: message.id.clone(),
+                author: message.author.display_name(),
+                snippet: snippet_text,
+            }));
+            ui.close();
+        }
+        if ui.button("Копировать текст").clicked() {
+            actions.push(ChatAction::Copy(message.content.clone()));
+            ui.close();
+        }
+        if me == Some(message.author.id.as_str()) {
+            ui.separator();
+            if ui.button("Удалить").clicked() {
+                actions.push(ChatAction::Delete {
+                    message_id: message.id.clone(),
+                });
+                ui.close();
+            }
+        }
     });
 
     ui.add_space(if compact { 2.0 } else { 8.0 });
@@ -1693,6 +1992,17 @@ mod tests {
         if let Some(yesterday) = today.pred_opt() {
             assert_eq!(super::day_label(yesterday), "Вчера");
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "hits the network"]
+    async fn fetches_and_decodes_a_remote_image() {
+        let image = super::fetch_image(
+            "https://raw.githubusercontent.com/emilk/egui/main/crates/egui/assets/ferris.png",
+        )
+        .await
+        .expect("image");
+        assert!(image.resolution()[0] > 0 && image.resolution()[1] > 0);
     }
 
     #[test]
