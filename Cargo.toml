@@ -12,6 +12,7 @@ chrono = "0.4"
 eframe = "0.38"
 futures-util = "0.3"
 keyring = { version = "4", features = ["v1"] }
+open = "5"
 qrcode = { version = "0.14", default-features = false }
 rand = "0.8"
 reqwest = { version = "0.12", features = ["json"] }
@@ -19,6 +20,7 @@ rsa = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tiny_http = "0.12"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 toml = "0.8"

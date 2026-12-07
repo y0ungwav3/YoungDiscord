@@ -1,4 +1,5 @@
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -8,6 +9,7 @@ use rsa::pkcs8::EncodePublicKey;
 use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tiny_http::{Header, Method, Response, Server};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -17,6 +19,7 @@ use crate::debug;
 const GATEWAY_URL: &str = "wss://remote-auth-gateway.discord.gg/?v=2";
 const LOGIN_URL: &str = "https://discord.com/api/v9/users/@me/remote-auth/login";
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9205 Chrome/128.0.6613.186 Electron/32.2.7 Safari/537.36";
+const CAPTCHA_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Events of the "log in with QR code" flow.
 pub enum RemoteAuthEvent {
@@ -24,6 +27,8 @@ pub enum RemoteAuthEvent {
     Qr(String),
     /// The phone scanned the code.
     Scanned { username: String },
+    /// Discord asked for a captcha; the browser page is open.
+    Captcha,
     /// The phone confirmed the login; a user token is ready.
     Token(String),
     /// The flow stopped; the string explains why.
@@ -215,7 +220,7 @@ async fn session(tx: &UnboundedSender<RemoteAuthEvent>) -> Result<()> {
                         }
                     }
                     Step::Ticket(ticket) => {
-                        let encrypted = login_ticket(&ticket).await?;
+                        let encrypted = login_with_captcha(&ticket, tx).await?;
                         let token = String::from_utf8(keys.decrypt(&encrypted)?)
                             .context("the token is not valid UTF-8")?;
                         let _ = tx.send(RemoteAuthEvent::Token(token));
@@ -229,34 +234,253 @@ async fn session(tx: &UnboundedSender<RemoteAuthEvent>) -> Result<()> {
     }
 }
 
-async fn login_ticket(ticket: &str) -> Result<String> {
-    let response = reqwest::Client::new()
+async fn login_with_captcha(ticket: &str, tx: &UnboundedSender<RemoteAuthEvent>) -> Result<String> {
+    let mut solution: Option<CaptchaSolution> = None;
+
+    for _ in 0..3 {
+        match login_ticket(ticket, solution.as_ref()).await? {
+            LoginOutcome::Token(encrypted) => return Ok(encrypted),
+            LoginOutcome::Captcha(challenge) => {
+                let _ = tx.send(RemoteAuthEvent::Captcha);
+
+                let rqtoken = challenge.rqtoken.clone();
+                let session_id = challenge.session_id.clone();
+                let solved = tokio::task::spawn_blocking(move || solve_captcha(&challenge))
+                    .await
+                    .context("captcha task failed")?;
+
+                let Some(key) = solved else {
+                    return Err(anyhow!("капча не решена или браузер был закрыт"));
+                };
+                solution = Some(CaptchaSolution {
+                    key,
+                    rqtoken,
+                    session_id,
+                });
+            }
+        }
+    }
+
+    Err(anyhow!("Discord продолжает требовать капчу"))
+}
+
+enum LoginOutcome {
+    Token(String),
+    Captcha(CaptchaChallenge),
+}
+
+struct CaptchaChallenge {
+    sitekey: String,
+    rqdata: Option<String>,
+    rqtoken: Option<String>,
+    session_id: Option<String>,
+}
+
+struct CaptchaSolution {
+    key: String,
+    rqtoken: Option<String>,
+    session_id: Option<String>,
+}
+
+async fn login_ticket(
+    ticket: &str,
+    solution: Option<&CaptchaSolution>,
+) -> Result<LoginOutcome> {
+    let mut request = reqwest::Client::new()
         .post(LOGIN_URL)
         .header("User-Agent", USER_AGENT)
         .header("Origin", "https://discord.com")
-        .json(&json!({ "ticket": ticket }))
+        .header("X-Super-Properties", super_properties())
+        .header("X-Discord-Locale", "en-US")
+        .json(&json!({ "ticket": ticket }));
+
+    if let Some(solution) = solution {
+        request = request.header("x-captcha-key", solution.key.clone());
+        if let Some(rqtoken) = &solution.rqtoken {
+            request = request.header("x-captcha-rqtoken", rqtoken.clone());
+        }
+        if let Some(session_id) = &solution.session_id {
+            request = request.header("x-captcha-session-id", session_id.clone());
+        }
+    }
+
+    let response = request
         .send()
         .await
         .context("remote auth login request failed")?;
-
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
 
+    if status == reqwest::StatusCode::BAD_REQUEST {
+        if let Some(challenge) = challenge_from_body(&body) {
+            return Ok(LoginOutcome::Captcha(challenge));
+        }
+    }
+
     if !status.is_success() {
-        let hint = if body.contains("captcha") {
-            "Discord requires a captcha for this login; use a token instead"
-        } else {
-            "Discord rejected the QR login"
-        };
-        return Err(anyhow!("{hint} ({status}): {}", truncate(&body, 300)));
+        return Err(anyhow!(
+            "Discord rejected the QR login ({status}): {}",
+            truncate(&body, 300)
+        ));
     }
 
     let value: Value =
         serde_json::from_str(&body).context("could not parse the login response")?;
     value["encrypted_token"]
         .as_str()
-        .map(str::to_string)
+        .map(|token| LoginOutcome::Token(token.to_string()))
         .ok_or_else(|| anyhow!("no encrypted_token in the login response"))
+}
+
+fn challenge_from_body(body: &str) -> Option<CaptchaChallenge> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    if value.get("captcha_key").is_none() {
+        return None;
+    }
+    let sitekey = value["captcha_sitekey"].as_str()?.to_string();
+    if sitekey.is_empty() {
+        return None;
+    }
+    Some(CaptchaChallenge {
+        sitekey,
+        rqdata: value["captcha_rqdata"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        rqtoken: value["captcha_rqtoken"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        session_id: value["captcha_session_id"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+    })
+}
+
+/// Serves a local page with the Discord hCaptcha widget and waits for the token.
+/// The browser posts the token back to `/token`; the server is bound to loopback.
+fn solve_captcha(challenge: &CaptchaChallenge) -> Option<String> {
+    captcha_server(challenge, 0, true)
+}
+
+fn captcha_server(challenge: &CaptchaChallenge, port: u16, open_browser: bool) -> Option<String> {
+    let server = Server::http(("127.0.0.1", port)).ok()?;
+    let port = server.server_addr().to_ip()?.port();
+    let url = format!("http://127.0.0.1:{port}/");
+    debug::log(&format!("remote auth: opening the captcha page at {url}"));
+
+    if open_browser && open::that(&url).is_err() {
+        debug::log("remote auth: could not open the default browser");
+    }
+
+    let deadline = Instant::now() + CAPTCHA_TIMEOUT;
+    while Instant::now() < deadline {
+        let Ok(Some(mut request)) = server.recv_timeout(Duration::from_millis(500)) else {
+            continue;
+        };
+
+        match (request.method(), request.url()) {
+            (&Method::Get, "/") => {
+                let html = captcha_page(challenge);
+                let response = Response::from_string(html).with_header(
+                    Header::from_bytes("Content-Type", "text/html; charset=utf-8")
+                        .expect("static header"),
+                );
+                let _ = request.respond(response);
+            }
+            (&Method::Post, "/token") => {
+                let mut body = String::new();
+                let _ = request.as_reader().read_to_string(&mut body);
+                let _ = request.respond(Response::from_string("ok"));
+
+                return serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|value| value["token"].as_str().map(str::to_string))
+                    .filter(|token| !token.is_empty());
+            }
+            _ => {
+                let _ = request.respond(Response::empty(404));
+            }
+        }
+    }
+
+    None
+}
+
+fn captcha_page(challenge: &CaptchaChallenge) -> String {
+    let sitekey = serde_json::to_string(&challenge.sitekey).unwrap_or_else(|_| "\"\"".into());
+    let rqdata = challenge
+        .rqdata
+        .as_ref()
+        .map(|value| serde_json::to_string(value).unwrap_or_else(|_| "null".into()))
+        .unwrap_or_else(|| "null".into());
+
+    format!(
+        r#"<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>YoungDiscord — проверка Discord</title>
+<script src="https://js.hcaptcha.com/1/api.js?render=explicit&onload=ycLoad" async defer></script>
+<style>
+  html, body {{ margin: 0; height: 100%; background: #1e1f22; color: #dbdee1;
+    font-family: "Segoe UI", Arial, sans-serif; }}
+  main {{ max-width: 520px; margin: 0 auto; padding: 48px 24px; text-align: center; }}
+  h1 {{ font-size: 22px; margin: 0 0 8px; }}
+  p {{ color: #949ba4; font-size: 14px; line-height: 1.5; }}
+  #box {{ display: flex; justify-content: center; margin: 28px 0; }}
+  #status {{ color: #57f287; font-weight: 600; }}
+  small {{ color: #6d6f78; }}
+</style>
+</head>
+<body>
+<main>
+  <h1>Discord требует подтверждение</h1>
+  <p>Решите капчу ниже — токен автоматически вернётся в YoungDiscord.</p>
+  <div id="box"></div>
+  <p id="status"></p>
+  <small>Можно закрыть эту страницу после успешной проверки.</small>
+</main>
+<script>
+  function ycLoad() {{
+    hcaptcha.render('box', {{
+      sitekey: {sitekey},
+      rqdata: {rqdata},
+      callback: function (token) {{
+        document.getElementById('status').textContent = 'Готово! Вернитесь в YoungDiscord.';
+        fetch('/token', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ token: token }})
+        }});
+      }}
+    }});
+  }}
+</script>
+</body>
+</html>"#
+    )
+}
+
+fn super_properties() -> &'static str {
+    static PROPERTIES: OnceLock<String> = OnceLock::new();
+    PROPERTIES.get_or_init(|| {
+        STANDARD.encode(
+            json!({
+                "os": "Windows",
+                "browser": "Discord Client",
+                "device": "",
+                "system_locale": "en-US",
+                "client_version": "1.0.9205",
+                "release_channel": "stable",
+                "client_build_number": 352000,
+                "native_build_number": null,
+                "client_event_source": null
+            })
+            .to_string(),
+        )
+    })
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {
@@ -349,6 +573,94 @@ mod tests {
             Step::Emit(RemoteAuthEvent::Cancelled(_))
         ));
         assert_eq!(keys.decrypt(&encrypt(&keys, b"tok")).unwrap(), b"tok");
+    }
+
+    #[test]
+    fn parses_a_captcha_challenge() {
+        let body = r#"{"captcha_key":["captcha-required"],"captcha_sitekey":"abc","captcha_service":"hcaptcha","captcha_session_id":"sess","captcha_rqdata":"rq"}"#;
+        let challenge = challenge_from_body(body).expect("challenge");
+        assert_eq!(challenge.sitekey, "abc");
+        assert_eq!(challenge.rqdata.as_deref(), Some("rq"));
+        assert_eq!(challenge.session_id.as_deref(), Some("sess"));
+        assert!(challenge.rqtoken.is_none());
+
+        assert!(challenge_from_body(r#"{"message":"nope"}"#).is_none());
+    }
+
+    #[test]
+    fn captcha_page_contains_the_widget_and_callback() {
+        let challenge = CaptchaChallenge {
+            sitekey: "sk-123".into(),
+            rqdata: None,
+            rqtoken: None,
+            session_id: None,
+        };
+        let html = captcha_page(&challenge);
+        assert!(html.contains("sk-123"));
+        assert!(html.contains("hcaptcha.render"));
+        assert!(html.contains("/token"));
+    }
+
+    #[test]
+    fn super_properties_is_base64_json() {
+        let decoded = STANDARD.decode(super_properties()).expect("base64");
+        let value: serde_json::Value = serde_json::from_slice(&decoded).expect("json");
+        assert_eq!(value["os"], "Windows");
+    }
+
+    #[test]
+    fn loopback_captcha_server_accepts_a_token() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        let challenge = CaptchaChallenge {
+            sitekey: "sk-test".into(),
+            rqdata: None,
+            rqtoken: None,
+            session_id: None,
+        };
+
+        let port = {
+            let probe = TcpListener::bind("127.0.0.1:0").expect("probe listener");
+            probe.local_addr().expect("probe addr").port()
+        };
+        let handle = std::thread::spawn(move || captcha_server(&challenge, port, false));
+
+        let get = |path: &str| {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            let request = format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).expect("write");
+            let mut response = String::new();
+            stream.read_to_string(&mut response).expect("read");
+            response
+        };
+
+        let mut page = String::new();
+        for _ in 0..100 {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                page = get("/");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(page.contains("hcaptcha.render"), "page was not served: {page}");
+
+        let body = r#"{"token":"tok-123"}"#;
+        let request = format!(
+            "POST /token HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream.write_all(request.as_bytes()).expect("write");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("read");
+        assert!(response.contains("ok"));
+
+        assert_eq!(handle.join().unwrap().as_deref(), Some("tok-123"));
     }
 
     #[tokio::test]

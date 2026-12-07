@@ -167,6 +167,10 @@ impl Gui {
                     self.qr_status =
                         format!("Сканировано: {username}. Подтвердите вход на телефоне…");
                 }
+                RemoteAuthEvent::Captcha => {
+                    self.qr_status =
+                        "Discord требует капчу — решите её в открывшемся браузере".to_string();
+                }
                 RemoteAuthEvent::Token(token) => {
                     if let Err(err) = crate::config::store_token(&token) {
                         crate::debug::log(&format!("could not save the QR token: {err:#}"));
