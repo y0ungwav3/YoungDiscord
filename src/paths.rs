@@ -19,19 +19,3 @@ pub fn state_file() -> PathBuf {
 pub fn session_file() -> PathBuf {
     app_dir().join("session.json")
 }
-
-/// Directory used before the app was renamed to Lumen.
-pub fn legacy_app_dir() -> PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        return PathBuf::from(appdata).join("youngdiscord");
-    }
-    std::env::temp_dir().join("youngdiscord")
-}
-
-pub fn legacy_state_file() -> PathBuf {
-    legacy_app_dir().join("state.json")
-}
-
-pub fn legacy_session_file() -> PathBuf {
-    legacy_app_dir().join("session.json")
-}

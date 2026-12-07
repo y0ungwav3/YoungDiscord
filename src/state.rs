@@ -13,7 +13,6 @@ pub struct SavedState {
 
 pub fn load_state() -> SavedState {
     std::fs::read_to_string(paths::state_file())
-        .or_else(|_| std::fs::read_to_string(paths::legacy_state_file()))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
@@ -42,9 +41,7 @@ const SESSION_MAX_AGE_SECS: i64 = 240;
 #[allow(dead_code)]
 pub fn load_session() -> Option<SavedSession> {
     let path = paths::session_file();
-    let text = std::fs::read_to_string(&path)
-        .or_else(|_| std::fs::read_to_string(paths::legacy_session_file()))
-        .ok()?;
+    let text = std::fs::read_to_string(&path).ok()?;
     let session: SavedSession = serde_json::from_str(&text).ok()?;
 
     let age = chrono::Utc::now().timestamp() - session.saved_at;
@@ -65,5 +62,4 @@ pub fn save_session(session: &SavedSession) {
 
 pub fn clear_session() {
     let _ = std::fs::remove_file(paths::session_file());
-    let _ = std::fs::remove_file(paths::legacy_session_file());
 }

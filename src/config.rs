@@ -5,7 +5,6 @@ use serde::Deserialize;
 
 const KEYRING_SERVICE: &str = "lumen";
 const KEYRING_ACCOUNT: &str = "default";
-const LEGACY_KEYRING_SERVICES: [&str; 2] = ["youngdiscord", "discord-tui"];
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -51,11 +50,9 @@ pub fn try_load() -> Result<Option<Config>> {
 
     if forget_token {
         let mut removed = false;
-        for service in std::iter::once(KEYRING_SERVICE).chain(LEGACY_KEYRING_SERVICES) {
-            if let Ok(entry) = keyring::Entry::new(service, KEYRING_ACCOUNT) {
-                if entry.delete_credential().is_ok() {
-                    removed = true;
-                }
+        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
+            if entry.delete_credential().is_ok() {
+                removed = true;
             }
         }
         if removed {
@@ -123,22 +120,7 @@ fn keyring_entry() -> Result<keyring::Entry> {
 }
 
 fn read_keyring_token() -> Option<String> {
-    if let Some(token) = read_keyring_service(KEYRING_SERVICE) {
-        return Some(token);
-    }
-
-    // Migrate a token saved under the old app name.
-    for service in LEGACY_KEYRING_SERVICES {
-        if let Some(token) = read_keyring_service(service) {
-            if let Ok(entry) = keyring::Entry::new(service, KEYRING_ACCOUNT) {
-                let _ = entry.delete_credential();
-            }
-            let _ = store_token(&token);
-            return Some(token);
-        }
-    }
-
-    None
+    read_keyring_service(KEYRING_SERVICE)
 }
 
 fn read_keyring_service(service: &str) -> Option<String> {
@@ -171,14 +153,8 @@ fn config_paths() -> Vec<PathBuf> {
 
     if let Ok(appdata) = std::env::var("APPDATA") {
         paths.push(
-            PathBuf::from(&appdata)
-                .join("lumen")
-                .join("config.toml"),
-        );
-        // Fall back to the config of the previous app name.
-        paths.push(
             PathBuf::from(appdata)
-                .join("youngdiscord")
+                .join("lumen")
                 .join("config.toml"),
         );
     }
