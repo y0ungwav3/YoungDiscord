@@ -7,7 +7,7 @@ use eframe::egui::{self, Align2, FontId, Stroke};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use crate::app::{App, AppEvent, Guild, PresenceInfo};
+use crate::app::{App, AppEvent, Guild, PresenceInfo, VoiceParticipant};
 use crate::config::Config;
 use crate::discord::gateway::{self, ClientCommand};
 use crate::discord::model::{
@@ -402,12 +402,13 @@ impl Gui {
     }
 
     fn chat_header(&mut self, ui: &mut egui::Ui) {
-        let (channel, status, online) = {
+        let (channel, status, online, voice_status) = {
             let app = self.app.as_ref().expect("app state");
             (
                 app.current_channel_name(),
                 app.status.clone(),
                 app.status == "online",
+                app.voice_status.clone(),
             )
         };
 
@@ -433,6 +434,13 @@ impl Gui {
                     }
                     if !online {
                         ui.label(egui::RichText::new(status).small().color(YELLOW));
+                    }
+                    if let Some(voice_status) = voice_status {
+                        ui.label(
+                            egui::RichText::new(voice_status)
+                                .small()
+                                .color(MUTED),
+                        );
                     }
                 },
             );
@@ -713,6 +721,7 @@ impl Gui {
 
     fn channel_list(&mut self, ui: &mut egui::Ui) {
         let mut channel_click = None;
+        let mut voice_click = None;
 
         {
             let app = self.app.as_ref().expect("app state");
@@ -751,10 +760,64 @@ impl Gui {
                             channel_click = Some(index);
                         }
                     }
+
+                    let voice_channels = app
+                        .guilds
+                        .get(app.guild_idx)
+                        .map(|guild| guild.voice_channels.as_slice())
+                        .unwrap_or(&[]);
+
+                    if !voice_channels.is_empty() {
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new("ГОЛОСОВЫЕ КАНАЛЫ")
+                                .font(bold(11.0))
+                                .color(MUTED),
+                        );
+                        ui.add_space(4.0);
+
+                        for channel in voice_channels {
+                            let joined =
+                                app.voice_channel.as_deref() == Some(channel.id.as_str());
+                            let participants = app
+                                .voice_states
+                                .get(&channel.id)
+                                .map(|list| list.as_slice())
+                                .unwrap_or(&[]);
+
+                            if voice_row(ui, joined, &channel.display_name(), participants)
+                                .clicked()
+                            {
+                                voice_click = Some(channel.id.clone());
+                            }
+                        }
+                    }
                 });
         }
 
-        if let Some(index) = channel_click {
+        if let Some(channel_id) = voice_click {
+            let guild_id = self
+                .app
+                .as_ref()
+                .and_then(|app| app.guilds.get(app.guild_idx).map(|g| g.id.clone()));
+            let joined = self
+                .app
+                .as_ref()
+                .and_then(|app| app.voice_channel.clone())
+                .as_deref()
+                == Some(channel_id.as_str());
+            let tx = self.cmd_tx.clone();
+
+            if let (Some(app), Some(guild_id), Some(tx)) =
+                (self.app.as_mut(), guild_id, tx.as_ref())
+            {
+                if joined {
+                    app.leave_voice(tx);
+                } else {
+                    app.join_voice(&guild_id, &channel_id, tx);
+                }
+            }
+        } else if let Some(index) = channel_click {
             let tx = self.cmd_tx.clone();
             if let (Some(app), Some(tx)) = (self.app.as_mut(), tx.as_ref()) {
                 app.select_channel(index, tx);
@@ -774,6 +837,13 @@ impl Gui {
             .map(|user| user.display_name())
             .unwrap_or_else(|| "не подключено".to_string());
         let images = &self.images;
+        let (muted, deafened) = self
+            .app
+            .as_ref()
+            .map(|app| (app.self_mute, app.self_deaf))
+            .unwrap_or((false, false));
+        let mut toggle_mute = false;
+        let mut toggle_deafen = false;
 
         ui.horizontal_centered(|ui| {
             match &user {
@@ -809,7 +879,39 @@ impl Gui {
                     );
                 });
             });
+
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    if ui
+                        .small_button(if deafened { "🔇" } else { "🎧" })
+                        .on_hover_text("Оглушить")
+                        .clicked()
+                    {
+                        toggle_deafen = true;
+                    }
+                    if ui
+                        .small_button(if muted { "🔇" } else { "🎙" })
+                        .on_hover_text("Микрофон")
+                        .clicked()
+                    {
+                        toggle_mute = true;
+                    }
+                },
+            );
         });
+
+        if toggle_mute || toggle_deafen {
+            if let Some(app) = self.app.as_mut() {
+                if let Some(tx) = self.cmd_tx.as_ref() {
+                    if toggle_deafen {
+                        app.toggle_deafen(tx);
+                    } else {
+                        app.toggle_mute(tx);
+                    }
+                }
+            }
+        }
     }
 
     fn members_panel(&self, ui: &mut egui::Ui) {
@@ -1219,6 +1321,14 @@ fn demo_app() -> App {
         parent_id: None,
         recipients: Vec::new(),
     };
+    let voice = |id: &str, name: &str| Channel {
+        id: id.to_string(),
+        name: Some(name.to_string()),
+        kind: 2,
+        position: 0,
+        parent_id: None,
+        recipients: Vec::new(),
+    };
 
     let mut presences = HashMap::new();
     presences.insert(
@@ -1260,6 +1370,7 @@ fn demo_app() -> App {
                 channel("c2", "rust"),
                 channel("c3", "off-topic"),
             ],
+            voice_channels: vec![voice("v1", "Общий")],
         },
         Guild {
             id: "g2".into(),
@@ -1270,6 +1381,7 @@ fn demo_app() -> App {
             members_loaded: true,
             presences: HashMap::new(),
             channels: vec![channel("c4", "flood")],
+            voice_channels: vec![voice("v2", "Флудилка")],
         },
         Guild {
             id: "g3".into(),
@@ -1280,6 +1392,7 @@ fn demo_app() -> App {
             members_loaded: true,
             presences: HashMap::new(),
             channels: vec![channel("c5", "ui")],
+            voice_channels: Vec::new(),
         },
     ];
     app.guild_idx = 0;
@@ -1391,6 +1504,23 @@ fn demo_app() -> App {
     app.unread_channels.insert("c2".into());
     app.mention_counts.insert("c3".into(), 2);
     app.unread_channels.insert("c4".into());
+    app.voice_states.insert(
+        "v1".into(),
+        vec![
+            VoiceParticipant {
+                user_id: "100".into(),
+                name: "Алиса".into(),
+                mute: false,
+                deaf: false,
+            },
+            VoiceParticipant {
+                user_id: "200".into(),
+                name: "Боб".into(),
+                mute: true,
+                deaf: false,
+            },
+        ],
+    );
 
     app
 }
@@ -2146,6 +2276,73 @@ fn message_layout(text: &str, size: f32) -> egui::text::LayoutJob {
     }
 
     job
+}
+
+fn voice_row(
+    ui: &mut egui::Ui,
+    joined: bool,
+    label: &str,
+    participants: &[VoiceParticipant],
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 28.0),
+        egui::Sense::click(),
+    );
+
+    if joined {
+        ui.painter().rect_filled(rect, 4.0, SELECTED_BG);
+    } else if response.hovered() {
+        ui.painter().rect_filled(rect, 4.0, HOVER_BG);
+    }
+
+    let painter = ui
+        .painter()
+        .with_clip_rect(rect.shrink2(egui::vec2(4.0, 0.0)));
+    painter.text(
+        egui::pos2(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "🔊",
+        FontId::proportional(14.0),
+        if joined { ACCENT } else { MUTED },
+    );
+    painter.text(
+        egui::pos2(rect.left() + 30.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(15.0),
+        if joined { egui::Color32::WHITE } else { MUTED },
+    );
+
+    for participant in participants {
+        ui.horizontal(|ui| {
+            ui.add_space(34.0);
+            let (avatar, _) =
+                ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+            ui.painter()
+                .circle_filled(avatar.center(), 10.0, author_color(&participant.user_id));
+            ui.painter().text(
+                avatar.center(),
+                Align2::CENTER_CENTER,
+                initials(&participant.name),
+                bold(9.0),
+                egui::Color32::WHITE,
+            );
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(participant.name.as_str())
+                    .small()
+                    .color(MUTED),
+            );
+            if participant.deaf {
+                ui.label(egui::RichText::new("🔕").small().color(DIM));
+            } else if participant.mute {
+                ui.label(egui::RichText::new("🔇").small().color(DIM));
+            }
+        });
+        ui.add_space(2.0);
+    }
+
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn sidebar_row(

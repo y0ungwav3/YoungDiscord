@@ -12,6 +12,7 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 use super::model::*;
 use super::rest::Rest;
+use super::voice;
 use crate::app::AppEvent;
 use crate::config::Config;
 use crate::debug;
@@ -48,6 +49,21 @@ pub enum ClientCommand {
         message_id: String,
         emoji: String,
         add: bool,
+    },
+    JoinVoice {
+        guild_id: String,
+        channel_id: String,
+        self_mute: bool,
+        self_deaf: bool,
+    },
+    UpdateVoice {
+        guild_id: String,
+        channel_id: String,
+        self_mute: bool,
+        self_deaf: bool,
+    },
+    LeaveVoice {
+        guild_id: String,
     },
 }
 
@@ -278,6 +294,9 @@ async fn drive_session(
     let mut identified = resume.is_some();
     let mut ready_seen = false;
     let mut acked = true;
+    let mut my_user_id = String::new();
+    let mut voice_session_id: Option<String> = None;
+    let mut voice_handle: Option<tokio::task::JoinHandle<()>> = None;
 
     let mut heartbeat = tokio::time::interval(Duration::from_millis(heartbeat_ms));
     heartbeat.tick().await; // the first tick fires immediately
@@ -329,6 +348,7 @@ async fn drive_session(
                                                 }
                                                 identified = true;
                                                 ready_seen = true;
+                                                my_user_id = ready.user.id.clone();
                                                 state::save_session(&SavedSession {
                                                     resume_url: resume_url.clone(),
                                                     session_id: session_id.clone(),
@@ -441,6 +461,94 @@ async fn drive_session(
                                             let _ = ui_tx.send(event);
                                         }
                                     }
+                                    "VOICE_STATE_UPDATE" => {
+                                        let user_id = data["user_id"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_string();
+                                        let guild_id = data["guild_id"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_string();
+                                        let channel_id = data["channel_id"]
+                                            .as_str()
+                                            .map(str::to_string);
+                                        let session_id = data["session_id"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_string();
+                                        let self_mute =
+                                            data["self_mute"].as_bool().unwrap_or(false);
+                                        let self_deaf =
+                                            data["self_deaf"].as_bool().unwrap_or(false);
+                                        let name = data["member"]["user"]["global_name"]
+                                            .as_str()
+                                            .or_else(|| {
+                                                data["member"]["user"]["username"].as_str()
+                                            })
+                                            .map(str::to_string);
+
+                                        let _ = ui_tx.send(AppEvent::VoiceState {
+                                            guild_id: guild_id.clone(),
+                                            channel_id: channel_id.clone(),
+                                            user_id: user_id.clone(),
+                                            name,
+                                            self_mute,
+                                            self_deaf,
+                                        });
+
+                                        if !my_user_id.is_empty() && user_id == my_user_id {
+                                            if channel_id.is_some() {
+                                                voice_session_id = Some(session_id);
+                                            } else {
+                                                voice_session_id = None;
+                                                if let Some(handle) = voice_handle.take() {
+                                                    handle.abort();
+                                                }
+                                                let _ = ui_tx.send(AppEvent::VoiceStatus(
+                                                    "голос: отключено".into(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    "VOICE_SERVER_UPDATE" => {
+                                        let guild_id = data["guild_id"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_string();
+                                        let endpoint = data["endpoint"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_string();
+                                        let token = data["token"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_string();
+
+                                        if !endpoint.is_empty() {
+                                            if let Some(handle) = voice_handle.take() {
+                                                handle.abort();
+                                            }
+                                            if let Some(session_id) =
+                                                voice_session_id.clone()
+                                            {
+                                                let ui = ui_tx.clone();
+                                                let _ = ui_tx.send(AppEvent::VoiceStatus(
+                                                    "голос: подключаюсь…".into(),
+                                                ));
+                                                voice_handle = Some(tokio::spawn(
+                                                    voice::run(
+                                                        endpoint,
+                                                        guild_id,
+                                                        my_user_id.clone(),
+                                                        session_id,
+                                                        token,
+                                                        ui,
+                                                    ),
+                                                ));
+                                            }
+                                        }
+                                    }
                                     "TYPING_START" => {
                                         if let Ok(typing) =
                                             serde_json::from_value::<TypingPayload>(data.clone())
@@ -537,6 +645,53 @@ async fn drive_session(
                         } else {
                             handle_command(ClientCommand::FetchMembers { guild_id }, rest, ui_tx);
                         }
+                    }
+                    Some(ClientCommand::JoinVoice {
+                        guild_id,
+                        channel_id,
+                        self_mute,
+                        self_deaf,
+                    }) => {
+                        send_json(&mut sink, json!({
+                            "op": 4,
+                            "d": {
+                                "guild_id": guild_id,
+                                "channel_id": channel_id,
+                                "self_mute": self_mute,
+                                "self_deaf": self_deaf,
+                            }
+                        })).await?;
+                    }
+                    Some(ClientCommand::UpdateVoice {
+                        guild_id,
+                        channel_id,
+                        self_mute,
+                        self_deaf,
+                    }) => {
+                        send_json(&mut sink, json!({
+                            "op": 4,
+                            "d": {
+                                "guild_id": guild_id,
+                                "channel_id": channel_id,
+                                "self_mute": self_mute,
+                                "self_deaf": self_deaf,
+                            }
+                        })).await?;
+                    }
+                    Some(ClientCommand::LeaveVoice { guild_id }) => {
+                        send_json(&mut sink, json!({
+                            "op": 4,
+                            "d": {
+                                "guild_id": guild_id,
+                                "channel_id": serde_json::Value::Null,
+                                "self_mute": false,
+                                "self_deaf": false,
+                            }
+                        })).await?;
+                        if let Some(handle) = voice_handle.take() {
+                            handle.abort();
+                        }
+                        voice_session_id = None;
                     }
                     Some(command) => handle_command(command, rest, ui_tx),
                     None => return Ok(SessionEnd {
@@ -711,6 +866,9 @@ fn handle_command(command: ClientCommand, rest: &Rest, ui_tx: &UnboundedSender<A
                     }
                 }
             }
+            ClientCommand::JoinVoice { .. }
+            | ClientCommand::UpdateVoice { .. }
+            | ClientCommand::LeaveVoice { .. } => {}
         }
     });
 }

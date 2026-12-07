@@ -18,10 +18,19 @@ pub struct Guild {
     pub name: String,
     pub icon: Option<String>,
     pub channels: Vec<Channel>,
+    pub voice_channels: Vec<Channel>,
     pub members: Vec<Member>,
     pub members_loaded: bool,
     pub presences: HashMap<String, PresenceInfo>,
     pub loaded: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct VoiceParticipant {
+    pub user_id: String,
+    pub name: String,
+    pub mute: bool,
+    pub deaf: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +89,15 @@ pub enum AppEvent {
         user_id: String,
         name: Option<String>,
     },
+    VoiceState {
+        guild_id: String,
+        channel_id: Option<String>,
+        user_id: String,
+        name: Option<String>,
+        self_mute: bool,
+        self_deaf: bool,
+    },
+    VoiceStatus(String),
     Error(String),
     Fatal(String),
 }
@@ -103,6 +121,11 @@ pub struct App {
     pub pending_presences: HashMap<String, HashMap<String, PresenceInfo>>,
     pub unread_channels: HashSet<String>,
     pub mention_counts: HashMap<String, u32>,
+    pub voice_states: HashMap<String, Vec<VoiceParticipant>>,
+    pub voice_channel: Option<String>,
+    pub self_mute: bool,
+    pub self_deaf: bool,
+    pub voice_status: Option<String>,
 }
 
 impl Default for App {
@@ -130,6 +153,11 @@ impl App {
             pending_presences: HashMap::new(),
             unread_channels: HashSet::new(),
             mention_counts: HashMap::new(),
+            voice_states: HashMap::new(),
+            voice_channel: None,
+            self_mute: false,
+            self_deaf: false,
+            voice_status: None,
         }
     }
 
@@ -230,8 +258,59 @@ impl App {
         let _ = tx.send(ClientCommand::FetchOlder { channel_id, before });
     }
 
-    pub fn refresh(&mut self, tx: &UnboundedSender<ClientCommand>) {
+    pub fn join_voice(
+        &mut self,
+        guild_id: &str,
+        channel_id: &str,
+        tx: &UnboundedSender<ClientCommand>,
+    ) {
+        self.voice_status = Some("подключение к голосу…".into());
+        let _ = tx.send(ClientCommand::JoinVoice {
+            guild_id: guild_id.to_string(),
+            channel_id: channel_id.to_string(),
+            self_mute: self.self_mute,
+            self_deaf: self.self_deaf,
+        });
+    }
+
+    pub fn leave_voice(&mut self, tx: &UnboundedSender<ClientCommand>) {
         if let Some(guild) = self.guilds.get(self.guild_idx) {
+            let _ = tx.send(ClientCommand::LeaveVoice {
+                guild_id: guild.id.clone(),
+            });
+        }
+        self.voice_channel = None;
+        self.voice_status = None;
+    }
+
+    pub fn toggle_mute(&mut self, tx: &UnboundedSender<ClientCommand>) {
+        self.self_mute = !self.self_mute;
+        self.send_voice_update(tx);
+    }
+
+    pub fn toggle_deafen(&mut self, tx: &UnboundedSender<ClientCommand>) {
+        self.self_deaf = !self.self_deaf;
+        if self.self_deaf {
+            self.self_mute = true;
+        }
+        self.send_voice_update(tx);
+    }
+
+    fn send_voice_update(&self, tx: &UnboundedSender<ClientCommand>) {
+        let (Some(channel_id), Some(guild)) =
+            (self.voice_channel.as_ref(), self.guilds.get(self.guild_idx))
+        else {
+            return;
+        };
+        let _ = tx.send(ClientCommand::UpdateVoice {
+            guild_id: guild.id.clone(),
+            channel_id: channel_id.clone(),
+            self_mute: self.self_mute,
+            self_deaf: self.self_deaf,
+        });
+    }
+
+    pub fn refresh(&mut self, tx: &UnboundedSender<ClientCommand>) {        if let Some(guild) = self.guilds.get(self.guild_idx) {
             let _ = tx.send(ClientCommand::FetchChannels {
                 guild_id: guild.id.clone(),
             });
@@ -263,6 +342,7 @@ impl App {
                             name: "Direct Messages".into(),
                             icon: None,
                             channels,
+                            voice_channels: Vec::new(),
                             members: Vec::new(),
                             members_loaded: true,
                             presences: HashMap::new(),
@@ -277,6 +357,14 @@ impl App {
                 mut channels,
             } => {
                 sort_channels(&mut channels);
+
+                let mut voice_channels: Vec<Channel> = channels
+                    .iter()
+                    .filter(|channel| channel.kind == 2)
+                    .cloned()
+                    .collect();
+                voice_channels.sort_by_key(|channel| channel.position);
+
                 channels.retain(|channel| channel.kind == 0);
 
                 let preferred = self
@@ -286,6 +374,7 @@ impl App {
 
                 if let Some(guild) = self.guilds.iter_mut().find(|guild| guild.id == guild_id) {
                     guild.channels = channels;
+                    guild.voice_channels = voice_channels;
                     guild.loaded = true;
                 }
 
@@ -502,6 +591,58 @@ impl App {
                     }
                 }
             }
+            AppEvent::VoiceState {
+                guild_id,
+                channel_id,
+                user_id,
+                name,
+                self_mute,
+                self_deaf,
+            } => {
+                for participants in self.voice_states.values_mut() {
+                    participants.retain(|participant| participant.user_id != user_id);
+                }
+                self.voice_states.retain(|_, participants| !participants.is_empty());
+
+                let is_me = self
+                    .user
+                    .as_ref()
+                    .map(|user| user.id == user_id)
+                    .unwrap_or(false);
+                if is_me {
+                    self.voice_channel = channel_id.clone();
+                    self.self_mute = self_mute;
+                    self.self_deaf = self_deaf;
+                }
+
+                if let Some(channel_id) = channel_id {
+                    let display_name = name
+                        .or_else(|| {
+                            self.guilds
+                                .iter()
+                                .find(|guild| guild.id == guild_id)
+                                .and_then(|guild| {
+                                    guild
+                                        .members
+                                        .iter()
+                                        .find(|member| member.user.id == user_id)
+                                        .map(|member| member.display_name())
+                                })
+                        })
+                        .unwrap_or_else(|| "user".to_string());
+
+                    self.voice_states
+                        .entry(channel_id)
+                        .or_default()
+                        .push(VoiceParticipant {
+                            user_id,
+                            name: display_name,
+                            mute: self_mute,
+                            deaf: self_deaf,
+                        });
+                }
+            }
+            AppEvent::VoiceStatus(status) => self.voice_status = Some(status),
             AppEvent::Typing {
                 channel_id,
                 user_id,
@@ -553,6 +694,7 @@ impl App {
                     name: info.name,
                     icon: info.icon,
                     channels: Vec::new(),
+                    voice_channels: Vec::new(),
                     members: Vec::new(),
                     members_loaded: false,
                     presences: HashMap::new(),
