@@ -47,6 +47,12 @@ pub enum AppEvent {
         guild_id: String,
         members: Vec<Member>,
     },
+    MembersChunk {
+        guild_id: String,
+        members: Vec<Member>,
+        chunk_index: u32,
+        chunk_count: u32,
+    },
     Presences {
         guild_id: String,
         presences: Vec<Presence>,
@@ -296,6 +302,30 @@ impl App {
                     guild.members_loaded = true;
                 }
             }
+            AppEvent::MembersChunk {
+                guild_id,
+                members,
+                chunk_index,
+                chunk_count,
+            } => {
+                if let Some(guild) = self.guilds.iter_mut().find(|guild| guild.id == guild_id) {
+                    if chunk_index == 0 {
+                        guild.members = members;
+                    } else {
+                        let existing: HashSet<String> = guild
+                            .members
+                            .iter()
+                            .map(|member| member.user.id.clone())
+                            .collect();
+                        guild.members.extend(
+                            members
+                                .into_iter()
+                                .filter(|member| !existing.contains(&member.user.id)),
+                        );
+                    }
+                    guild.members_loaded = chunk_index + 1 >= chunk_count;
+                }
+            }
             AppEvent::Presences {
                 guild_id,
                 presences,
@@ -538,6 +568,7 @@ impl App {
             .unwrap_or(0);
 
         self.ensure_channels(tx);
+        self.ensure_members(tx);
     }
 
     fn ensure_members(&mut self, tx: &UnboundedSender<ClientCommand>) {

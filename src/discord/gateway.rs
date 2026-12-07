@@ -3,6 +3,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -16,8 +17,10 @@ use crate::config::Config;
 use crate::debug;
 use crate::state::{self, SavedSession};
 
-/// Gateway intents: GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT | GUILD_PRESENCES
-const INTENTS: u64 = 1 | (1 << 8) | (1 << 9) | (1 << 12) | (1 << 15);
+/// Gateway intents: GUILDS | GUILD_MEMBERS | GUILD_PRESENCES | GUILD_MESSAGES |
+/// DIRECT_MESSAGES | MESSAGE_CONTENT
+const INTENTS: u64 = 1 | (1 << 1) | (1 << 8) | (1 << 9) | (1 << 12) | (1 << 15);
+const GUILD_MEMBERS_INTENT: u64 = 1 << 1;
 const PRESENCE_INTENT: u64 = 1 << 8;
 const MESSAGE_CONTENT_INTENT: u64 = 1 << 15;
 
@@ -69,20 +72,32 @@ struct SessionEnd {
     ready: bool,
 }
 
+#[derive(Deserialize)]
+struct MemberChunk {
+    guild_id: String,
+    #[serde(default)]
+    members: Vec<Member>,
+    #[serde(default)]
+    presences: Vec<Presence>,
+    #[serde(default)]
+    chunk_index: u32,
+    #[serde(default = "default_chunk_count")]
+    chunk_count: u32,
+}
+
+fn default_chunk_count() -> u32 {
+    1
+}
+
 pub async fn run(
     config: Config,
     rest: Rest,
     mut cmd_rx: UnboundedReceiver<ClientCommand>,
     ui_tx: UnboundedSender<AppEvent>,
 ) {
-    let mut resume: Option<ResumeState> = state::load_session().map(|saved| ResumeState {
-        url: saved.resume_url,
-        session_id: saved.session_id,
-        seq: saved.seq,
-    });
-    if resume.is_some() {
-        debug::log("gateway: using the cached session");
-    }
+    // A cached session is only safe for reconnects inside one run: resuming a
+    // stale session on startup can hang without ever delivering READY.
+    let mut resume: Option<ResumeState> = None;
 
     let mut intents = INTENTS;
     let mut failures: u32 = 0;
@@ -123,6 +138,16 @@ pub async fn run(
             }
             SessionOutcome::Retry => {}
             SessionOutcome::DisallowedIntents => {
+                if intents & GUILD_MEMBERS_INTENT != 0 {
+                    debug::log("gateway: disallowed intents, dropping GUILD_MEMBERS and retrying");
+                    intents &= !GUILD_MEMBERS_INTENT;
+                    resume = None;
+                    state::clear_session();
+                    let _ = ui_tx.send(AppEvent::Status(
+                        "member intent is disabled for this app".into(),
+                    ));
+                    continue;
+                }
                 if intents & PRESENCE_INTENT != 0 {
                     debug::log("gateway: disallowed intents, dropping GUILD_PRESENCES and retrying");
                     intents &= !PRESENCE_INTENT;
@@ -336,6 +361,12 @@ async fn drive_session(
                                                     channels: guild.channels,
                                                 });
                                             }
+                                            if !guild.members.is_empty() {
+                                                let _ = ui_tx.send(AppEvent::Members {
+                                                    guild_id: guild.id.clone(),
+                                                    members: guild.members,
+                                                });
+                                            }
                                             if !guild.presences.is_empty() {
                                                 let _ = ui_tx.send(AppEvent::Presences {
                                                     guild_id: guild.id,
@@ -366,6 +397,26 @@ async fn drive_session(
                                                 channel_id: deleted.channel_id,
                                                 message_id: deleted.id,
                                             });
+                                        }
+                                    }
+                                    "GUILD_MEMBERS_CHUNK" => {
+                                        if let Ok(chunk) =
+                                            serde_json::from_value::<MemberChunk>(data.clone())
+                                        {
+                                            if !chunk.members.is_empty() {
+                                                let _ = ui_tx.send(AppEvent::MembersChunk {
+                                                    guild_id: chunk.guild_id.clone(),
+                                                    members: chunk.members,
+                                                    chunk_index: chunk.chunk_index,
+                                                    chunk_count: chunk.chunk_count,
+                                                });
+                                            }
+                                            if !chunk.presences.is_empty() {
+                                                let _ = ui_tx.send(AppEvent::Presences {
+                                                    guild_id: chunk.guild_id,
+                                                    presences: chunk.presences,
+                                                });
+                                            }
                                         }
                                     }
                                     "PRESENCE_UPDATE" => {
@@ -471,6 +522,22 @@ async fn drive_session(
 
             command = cmd_rx.recv() => {
                 match command {
+                    Some(ClientCommand::FetchMembers { guild_id }) => {
+                        if intents & GUILD_MEMBERS_INTENT != 0 {
+                            debug::log(&format!("gateway: requesting members of {guild_id}"));
+                            send_json(&mut sink, json!({
+                                "op": 8,
+                                "d": {
+                                    "guild_id": guild_id,
+                                    "query": "",
+                                    "limit": 0,
+                                    "presences": true,
+                                }
+                            })).await?;
+                        } else {
+                            handle_command(ClientCommand::FetchMembers { guild_id }, rest, ui_tx);
+                        }
+                    }
                     Some(command) => handle_command(command, rest, ui_tx),
                     None => return Ok(SessionEnd {
                         outcome: SessionOutcome::Fresh,
@@ -555,10 +622,6 @@ fn handle_command(command: ClientCommand, rest: &Rest, ui_tx: &UnboundedSender<A
                     }
                     Err(err) => {
                         debug::log(&format!("members: {err:#}"));
-                        let _ = ui_tx.send(AppEvent::Members {
-                            guild_id,
-                            members: Vec::new(),
-                        });
                     }
                 }
             }

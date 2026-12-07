@@ -57,6 +57,8 @@ pub struct PresenceUser {
 pub struct Activity {
     #[serde(default)]
     pub name: String,
+    #[serde(default)]
+    pub state: Option<String>,
     #[serde(default, rename = "type")]
     pub kind: u8,
 }
@@ -72,18 +74,27 @@ pub struct Presence {
 
 impl Presence {
     pub fn activity_label(&self) -> Option<String> {
-        let activity = self.activities.first()?;
-        if activity.name.is_empty() {
-            return None;
+        for activity in &self.activities {
+            // Type 4 is a custom status: show its text, not the "Custom Status" name.
+            if activity.kind == 4 {
+                if let Some(state) = activity.state.as_ref().filter(|state| !state.is_empty()) {
+                    return Some(state.clone());
+                }
+                continue;
+            }
+            if activity.name.is_empty() {
+                continue;
+            }
+            return Some(match activity.kind {
+                0 => format!("Играет в {}", activity.name),
+                1 => format!("Стримит {}", activity.name),
+                2 => format!("Слушает {}", activity.name),
+                3 => format!("Смотрит {}", activity.name),
+                5 => format!("Соревнуется в {}", activity.name),
+                _ => activity.name.clone(),
+            });
         }
-        Some(match activity.kind {
-            0 => format!("Играет в {}", activity.name),
-            1 => format!("Стримит {}", activity.name),
-            2 => format!("Слушает {}", activity.name),
-            3 => format!("Смотрит {}", activity.name),
-            5 => format!("Соревнуется в {}", activity.name),
-            _ => activity.name.clone(),
-        })
+        None
     }
 }
 
@@ -227,6 +238,49 @@ pub struct TypingPayload {
     pub member: Option<TypingMember>,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{Activity, Presence, PresenceUser};
+
+    fn presence(activities: Vec<Activity>) -> Presence {
+        Presence {
+            user: PresenceUser { id: "1".into() },
+            status: "online".into(),
+            activities,
+        }
+    }
+
+    #[test]
+    fn playing_activity_is_formatted() {
+        let value = presence(vec![Activity {
+            name: "Dota 2".into(),
+            state: None,
+            kind: 0,
+        }]);
+        assert_eq!(value.activity_label().as_deref(), Some("Играет в Dota 2"));
+    }
+
+    #[test]
+    fn custom_status_uses_its_text() {
+        let value = presence(vec![Activity {
+            name: "Custom Status".into(),
+            state: Some("на позитиве".into()),
+            kind: 4,
+        }]);
+        assert_eq!(value.activity_label().as_deref(), Some("на позитиве"));
+    }
+
+    #[test]
+    fn empty_custom_status_is_ignored() {
+        let value = presence(vec![Activity {
+            name: "Custom Status".into(),
+            state: None,
+            kind: 4,
+        }]);
+        assert!(value.activity_label().is_none());
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReadyPayload {
     pub session_id: String,
@@ -245,6 +299,8 @@ pub struct GuildPayload {
     pub name: Option<String>,
     #[serde(default)]
     pub channels: Vec<Channel>,
+    #[serde(default)]
+    pub members: Vec<Member>,
     #[serde(default)]
     pub presences: Vec<Presence>,
 }

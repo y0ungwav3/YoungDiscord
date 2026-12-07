@@ -199,7 +199,72 @@ impl Gui {
         }
     }
 
-    fn drain_events(&mut self) {        while let Ok(event) = self.ui_rx.try_recv() {
+    fn image_urls(&self) -> Vec<String> {
+        let Some(app) = self.app.as_ref() else {
+            return Vec::new();
+        };
+        let mut urls: HashSet<String> = HashSet::new();
+
+        if let Some(user) = &app.user {
+            if let Some(url) = avatar_url(user) {
+                urls.insert(url);
+            }
+        }
+
+        for guild in &app.guilds {
+            if let Some(hash) = &guild.icon {
+                urls.insert(guild_icon_url(&guild.id, hash));
+            }
+            for member in &guild.members {
+                if let Some(url) = avatar_url(&member.user) {
+                    urls.insert(url);
+                }
+            }
+        }
+
+        for message in &app.messages {
+            if let Some(url) = avatar_url(&message.author) {
+                urls.insert(url);
+            }
+            for attachment in &message.attachments {
+                let is_image = attachment
+                    .content_type
+                    .as_deref()
+                    .map(|kind| kind.starts_with("image/"))
+                    .unwrap_or(false);
+                if is_image && !attachment.url.is_empty() {
+                    urls.insert(attachment.url.clone());
+                }
+            }
+        }
+
+        urls.into_iter().collect()
+    }
+
+    fn ensure_images(&mut self, urls: Vec<String>) {
+        for url in urls {
+            if self.images.contains_key(&url) || !self.image_pending.insert(url.clone()) {
+                continue;
+            }
+            let tx = self.image_tx.clone();
+            self.runtime.spawn(async move {
+                match fetch_image(&url).await {
+                    Ok(image) => {
+                        let _ = tx.send(ImageLoad::Loaded { url, image });
+                    }
+                    Err(error) => {
+                        let _ = tx.send(ImageLoad::Failed {
+                            url,
+                            error: format!("{error:#}"),
+                        });
+                    }
+                }
+            });
+        }
+    }
+
+    fn drain_events(&mut self) {
+        while let Ok(event) = self.ui_rx.try_recv() {
             let Some(app) = self.app.as_mut() else {
                 continue;
             };
@@ -464,6 +529,7 @@ impl Gui {
 
         {
             let app = self.app.as_ref().expect("app state");
+            let images = &self.images;
             egui::ScrollArea::vertical()
                 .id_salt("rail")
                 .auto_shrink([false, false])
@@ -510,12 +576,12 @@ impl Gui {
                         );
 
                         if let Some(hash) = &guild.icon {
-                            let url = format!(
-                                "https://cdn.discordapp.com/icons/{}/{}.png?size=96",
-                                guild.id, hash
-                            );
-                            egui::Image::from_uri(url)
-                                .fit_to_exact_size(egui::vec2(48.0, 48.0))
+                            let url = guild_icon_url(&guild.id, hash);
+                            if let Some(texture) = images.get(&url) {
+                                egui::Image::new(egui::load::SizedTexture::new(
+                                    texture.id(),
+                                    egui::vec2(48.0, 48.0),
+                                ))
                                 .corner_radius(egui::CornerRadius::same(24))
                                 .paint_at(
                                     ui,
@@ -524,6 +590,7 @@ impl Gui {
                                         egui::vec2(48.0, 48.0),
                                     ),
                                 );
+                            }
                         }
 
                         if response.clicked() {
@@ -644,11 +711,12 @@ impl Gui {
             .as_ref()
             .map(|user| user.display_name())
             .unwrap_or_else(|| "не подключено".to_string());
+        let images = &self.images;
 
         ui.horizontal_centered(|ui| {
             match &user {
                 Some(user) => {
-                    avatar_widget(ui, user, 36.0);
+                    avatar_widget(ui, user, 36.0, images);
                 }
                 None => {
                     let (rect, _) =
@@ -717,6 +785,7 @@ impl Gui {
             .collect();
         online.sort_by_key(|member| member.display_name().to_lowercase());
         offline.sort_by_key(|member| member.display_name().to_lowercase());
+        let images = &self.images;
 
         egui::ScrollArea::vertical()
             .id_salt("members")
@@ -728,6 +797,7 @@ impl Gui {
                     &format!("В СЕТИ — {}", online.len()),
                     &online,
                     presences,
+                    images,
                     false,
                 );
                 ui.add_space(14.0);
@@ -736,6 +806,7 @@ impl Gui {
                     &format!("НЕ В СЕТИ — {}", offline.len()),
                     &offline,
                     presences,
+                    images,
                     true,
                 );
                 ui.add_space(10.0);
@@ -744,45 +815,6 @@ impl Gui {
 
     fn chat(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
-
-        let image_urls: Vec<String> = {
-            let app = self.app.as_ref().expect("app state");
-            let unique: HashSet<String> = app
-                .messages
-                .iter()
-                .flat_map(|message| message.attachments.iter())
-                .filter(|attachment| {
-                    attachment
-                        .content_type
-                        .as_deref()
-                        .map(|kind| kind.starts_with("image/"))
-                        .unwrap_or(false)
-                        && !attachment.url.is_empty()
-                })
-                .map(|attachment| attachment.url.clone())
-                .collect();
-            unique.into_iter().collect()
-        };
-
-        for url in image_urls {
-            if self.images.contains_key(&url) || !self.image_pending.insert(url.clone()) {
-                continue;
-            }
-            let tx = self.image_tx.clone();
-            self.runtime.spawn(async move {
-                match fetch_image(&url).await {
-                    Ok(image) => {
-                        let _ = tx.send(ImageLoad::Loaded { url, image });
-                    }
-                    Err(error) => {
-                        let _ = tx.send(ImageLoad::Failed {
-                            url,
-                            error: format!("{error:#}"),
-                        });
-                    }
-                }
-            });
-        }
 
         let mut actions = Vec::new();
         let me = self
@@ -1003,6 +1035,8 @@ impl eframe::App for Gui {
         self.drain_events();
         self.drain_qr();
         self.drain_images(ui.ctx());
+        let urls = self.image_urls();
+        self.ensure_images(urls);
 
         if self.app.is_none() {
             self.login_ui(ui);
@@ -1425,7 +1459,7 @@ fn draw_message(
         if compact {
             ui.add_space(46.0);
         } else {
-            avatar_widget(ui, &message.author, 38.0);
+            avatar_widget(ui, &message.author, 38.0, images);
             ui.add_space(8.0);
         }
 
@@ -1694,6 +1728,7 @@ fn member_section(
     title: &str,
     members: &[&Member],
     presences: &HashMap<String, PresenceInfo>,
+    images: &HashMap<String, egui::TextureHandle>,
     dim: bool,
 ) {
     ui.horizontal(|ui| {
@@ -1703,7 +1738,7 @@ fn member_section(
     ui.add_space(6.0);
 
     for member in members {
-        member_row(ui, member, presences.get(&member.user.id), dim);
+        member_row(ui, member, presences.get(&member.user.id), images, dim);
         ui.add_space(4.0);
     }
 }
@@ -1712,6 +1747,7 @@ fn member_row(
     ui: &mut egui::Ui,
     member: &Member,
     presence: Option<&PresenceInfo>,
+    images: &HashMap<String, egui::TextureHandle>,
     dim: bool,
 ) {
     let status = presence
@@ -1721,7 +1757,7 @@ fn member_row(
 
     ui.horizontal(|ui| {
         ui.add_space(10.0);
-        let avatar = avatar_widget(ui, &member.user, 32.0);
+        let avatar = avatar_widget(ui, &member.user, 32.0, images);
         let dot = avatar.rect.right_bottom() + egui::vec2(-4.0, -4.0);
         ui.painter().circle_filled(dot, 5.5, SIDEBAR_BG);
         ui.painter().circle_filled(dot, 4.0, color);
@@ -1778,6 +1814,10 @@ fn send_button(ui: &mut egui::Ui, enabled: bool) -> bool {    let size = 30.0;
     enabled && response.clicked()
 }
 
+fn guild_icon_url(id: &str, hash: &str) -> String {
+    format!("https://cdn.discordapp.com/icons/{id}/{hash}.png?size=96")
+}
+
 fn avatar_url(user: &User) -> Option<String> {
     user.avatar
         .as_ref()
@@ -1790,7 +1830,12 @@ fn avatar_url(user: &User) -> Option<String> {
         })
 }
 
-fn avatar_widget(ui: &mut egui::Ui, user: &User, size: f32) -> egui::Response {
+fn avatar_widget(
+    ui: &mut egui::Ui,
+    user: &User,
+    size: f32,
+    images: &HashMap<String, egui::TextureHandle>,
+) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(size, size),
         egui::Sense::hover(),
@@ -1806,10 +1851,11 @@ fn avatar_widget(ui: &mut egui::Ui, user: &User, size: f32) -> egui::Response {
     );
 
     if let Some(url) = avatar_url(user) {
-        egui::Image::from_uri(url)
-            .fit_to_exact_size(rect.size())
-            .corner_radius(egui::CornerRadius::same((size / 2.0) as u8))
-            .paint_at(ui, rect);
+        if let Some(texture) = images.get(&url) {
+            egui::Image::new(egui::load::SizedTexture::new(texture.id(), rect.size()))
+                .corner_radius(egui::CornerRadius::same((size / 2.0) as u8))
+                .paint_at(ui, rect);
+        }
     }
 
     response

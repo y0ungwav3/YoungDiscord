@@ -38,6 +38,7 @@ pub struct SavedSession {
 /// Discord keeps sessions resumable for a few minutes; older entries are useless.
 const SESSION_MAX_AGE_SECS: i64 = 240;
 
+#[allow(dead_code)]
 pub fn load_session() -> Option<SavedSession> {
     let path = paths::session_file();
     let text = std::fs::read_to_string(&path).ok()?;
