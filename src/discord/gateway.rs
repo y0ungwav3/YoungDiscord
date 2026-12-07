@@ -255,8 +255,8 @@ async fn drive_session(
                         "intents": intents,
                         "properties": {
                             "os": std::env::consts::OS,
-                            "browser": "youngdiscord",
-                            "device": "youngdiscord",
+                            "browser": "lumen",
+                            "device": "lumen",
                         }
                     }
                 }),

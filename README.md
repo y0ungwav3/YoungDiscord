@@ -1,11 +1,11 @@
-# YoungDiscord
+# Lumen
 
 Нативный клиент Discord на Rust с GUI на `egui`/`eframe`: один бинарник, GPU-рендер,
 без Electron и WebView. Подключается к настоящему Discord через Gateway (WebSocket)
 и REST API.
 
 ```
-┌ YoungDiscord ─────────────────────────────────────────────────────────────┐
+┌ Lumen ─────────────────────────────────────────────────────────────┐
 │ SERVERS          │ # general · My Server                                  │
 │ # My Server      │ 12:04  Alice  привет!                                  │
 │ # Rust RU        │ 12:05  Bob    как дела?                                │
@@ -30,7 +30,7 @@ Discord **запрещает** сторонние клиенты и автома
 
 ```powershell
 cargo build --release
-.\target\release\youngdiscord.exe
+.\target\release\lumen.exe
 ```
 
 Без токена приложение открывает **экран входа** с двумя способами:
@@ -48,27 +48,27 @@ QR-вход использует тот же закрытый протокол `
 
 ```powershell
 # аргументом
-.\target\release\youngdiscord.exe --token "ВАШ_ТОКЕН" --bot
+.\target\release\lumen.exe --token "ВАШ_ТОКЕН" --bot
 
 # переменной окружения
 $env:DISCORD_TOKEN = "ВАШ_ТОКЕН"
-.\target\release\youngdiscord.exe --bot
+.\target\release\lumen.exe --bot
 
 # сохранить в keyring и больше не указывать
-.\target\release\youngdiscord.exe --token "ВАШ_ТОКЕН" --bot --save-token
-.\target\release\youngdiscord.exe --forget-token   # удалить из keyring
+.\target\release\lumen.exe --token "ВАШ_ТОКЕН" --bot --save-token
+.\target\release\lumen.exe --forget-token   # удалить из keyring
 
-# через config.toml (рядом с exe или в %APPDATA%\youngdiscord\config.toml)
+# через config.toml (рядом с exe или в %APPDATA%\lumen\config.toml)
 Copy-Item config.example.toml config.toml
 ```
 
 Если токен начинается с `Bot `, флаг `--bot` подставляется автоматически.
-В release-сборке консольное окно скрыто; лог пишется в `%TEMP%\youngdiscord.log`.
+В release-сборке консольное окно скрыто; лог пишется в `%TEMP%\lumen.log`.
 
 CLI-флаг `--demo` открывает интерфейс с тестовыми данными, без входа:
 
 ```powershell
-.\target\release\youngdiscord.exe --demo
+.\target\release\lumen.exe --demo
 ```
 
 ## Управление
@@ -90,7 +90,7 @@ CLI-флаг `--demo` открывает интерфейс с тестовым�
 - шрифт Segoe UI с настоящим bold, палитра и раскладка как в Discord;
 - экран входа: токен или **QR-код** (remote auth), сохранение в системный keyring;
 - Gateway v10: HELLO, IDENTIFY, RESUME, heartbeat, переподключение с backoff;
-- кэш сессии (`%APPDATA%\youngdiscord\session.json`) для быстрого RESUME;
+- кэш сессии (`%APPDATA%\lumen\session.json`) для быстрого RESUME;
 - события `READY`, `GUILD_CREATE`, `MESSAGE_CREATE` в реальном времени;
 - живые правки и удаления сообщений (`MESSAGE_UPDATE` / `MESSAGE_DELETE`);
 - вложения, embed'ы, ответы и реакции с подсчётом (свои — акцентом);

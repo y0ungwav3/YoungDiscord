@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::model::{Channel, GuildInfo, Message, User};
 
 const API_BASE: &str = "https://discord.com/api/v10";
-const USER_AGENT: &str = "DiscordTUI/0.1 (terminal client)";
+const USER_AGENT: &str = "Lumen/0.3 (desktop client)";
 const MAX_RATE_LIMIT_RETRIES: u32 = 3;
 const MAX_SERVER_ERROR_RETRIES: u32 = 2;
 

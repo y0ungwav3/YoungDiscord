@@ -460,7 +460,7 @@ fn captcha_page(challenge: &CaptchaChallenge) -> String {
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<title>YoungDiscord — проверка Discord</title>
+<title>Lumen — проверка Discord</title>
 <script src="https://js.hcaptcha.com/1/api.js?render=explicit&onload=ycLoad" async defer></script>
 <style>
   html, body {{ margin: 0; height: 100%; background: #1e1f22; color: #dbdee1;
@@ -476,7 +476,7 @@ fn captcha_page(challenge: &CaptchaChallenge) -> String {
 <body>
 <main>
   <h1>Discord требует подтверждение</h1>
-  <p>Решите капчу ниже — токен автоматически вернётся в YoungDiscord.</p>
+  <p>Решите капчу ниже — токен автоматически вернётся в Lumen.</p>
   <div id="box"></div>
   <p id="status"></p>
   <small>Можно закрыть эту страницу после успешной проверки.</small>
@@ -488,7 +488,7 @@ fn captcha_page(challenge: &CaptchaChallenge) -> String {
       theme: 'dark',
       size: {size},
       callback: function (token) {{
-        document.getElementById('status').textContent = 'Готово! Вернитесь в YoungDiscord.';
+        document.getElementById('status').textContent = 'Готово! Вернитесь в Lumen.';
         fetch('/token', {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},

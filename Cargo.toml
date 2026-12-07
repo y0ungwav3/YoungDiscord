@@ -1,6 +1,6 @@
 [package]
-name = "youngdiscord"
-version = "0.2.0"
+name = "lumen"
+version = "0.3.0"
 edition = "2021"
 description = "A native Rust GUI client for Discord"
 license = "MIT"

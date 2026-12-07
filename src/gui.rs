@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use chrono::{DateTime, Local, NaiveDate};
@@ -90,6 +90,7 @@ pub struct Gui {
     reply_to: Option<ReplyTarget>,
     images: HashMap<String, egui::TextureHandle>,
     image_pending: HashSet<String>,
+    image_failed: HashMap<String, Instant>,
     image_tx: UnboundedSender<ImageLoad>,
     image_rx: UnboundedReceiver<ImageLoad>,
 }
@@ -124,6 +125,7 @@ impl Gui {
             reply_to: None,
             images: HashMap::new(),
             image_pending: HashSet::new(),
+            image_failed: HashMap::new(),
             image_tx,
             image_rx,
         };
@@ -133,7 +135,7 @@ impl Gui {
             gui.reply_to = Some(ReplyTarget {
                 message_id: "m1".into(),
                 author: "Алиса".into(),
-                snippet: "Привет! Как тебе YoungDiscord?".into(),
+                snippet: "Привет! Как тебе Lumen?".into(),
             });
         } else if let Some(config) = config {
             gui.start(config);
@@ -191,9 +193,12 @@ impl Gui {
                     );
                     self.images.insert(url.clone(), texture);
                     self.image_pending.remove(&url);
+                    self.image_failed.remove(&url);
                 }
                 ImageLoad::Failed { url, error } => {
                     crate::debug::log(&format!("image {url}: {error}"));
+                    self.image_pending.remove(&url);
+                    self.image_failed.insert(url, Instant::now());
                 }
             }
         }
@@ -243,9 +248,15 @@ impl Gui {
 
     fn ensure_images(&mut self, urls: Vec<String>) {
         for url in urls {
-            if self.images.contains_key(&url) || !self.image_pending.insert(url.clone()) {
+            if self.images.contains_key(&url) || self.image_pending.contains(&url) {
                 continue;
             }
+            if let Some(failed_at) = self.image_failed.get(&url) {
+                if failed_at.elapsed() < Duration::from_secs(60) {
+                    continue;
+                }
+            }
+            self.image_pending.insert(url.clone());
             let tx = self.image_tx.clone();
             self.runtime.spawn(async move {
                 match fetch_image(&url).await {
@@ -968,7 +979,7 @@ impl Gui {
             ui.vertical_centered(|ui| {
                 ui.add_space((ui.available_height() * 0.10).max(16.0));
                 ui.label(
-                    egui::RichText::new("YoungDiscord")
+                    egui::RichText::new("Lumen")
                         .size(36.0)
                         .strong()
                         .color(ACCENT),
@@ -1147,7 +1158,8 @@ async fn fetch_image(url: &str) -> anyhow::Result<egui::ColorImage> {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     let client = CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .user_agent("YoungDiscord/0.2")
+            .user_agent("Lumen/0.3")
+            .timeout(Duration::from_secs(20))
             .build()
             .expect("image http client")
     });
@@ -1291,7 +1303,7 @@ fn demo_app() -> App {
         id: "m1".into(),
         channel_id: "c1".into(),
         author: alice.clone(),
-        content: "Привет! Как тебе YoungDiscord?".into(),
+        content: "Привет! Как тебе Lumen?".into(),
         timestamp: (now - chrono::Duration::minutes(9)).to_rfc3339(),
         edited_timestamp: None,
         attachments: Vec::new(),
@@ -1350,9 +1362,9 @@ fn demo_app() -> App {
                 content_type: Some("image/png".into()),
             }],
             embeds: vec![Embed {
-                title: Some("YoungDiscord на GitHub".into()),
+                title: Some("Lumen на GitHub".into()),
                 description: None,
-                url: Some("https://github.com/y0ungwav3/YoungDiscord".into()),
+                url: Some("https://github.com/y0ungwav3/lumen".into()),
                 kind: Some("rich".into()),
             }],
             reactions: Vec::new(),

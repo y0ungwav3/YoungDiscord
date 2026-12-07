@@ -36,12 +36,12 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([780.0, 480.0])
-            .with_title("YoungDiscord"),
+            .with_title("Lumen"),
         ..Default::default()
     };
 
     let result = eframe::run_native(
-        "YoungDiscord",
+        "Lumen",
         options,
         Box::new(move |cc| {
             Ok(Box::new(gui::Gui::new(

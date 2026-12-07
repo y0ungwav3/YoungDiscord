@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn init() {
-    let path = std::env::temp_dir().join("youngdiscord.log");
+    let path = std::env::temp_dir().join("lumen.log");
     let _ = LOG_PATH.set(path);
     log("---- session start ----");
 }
