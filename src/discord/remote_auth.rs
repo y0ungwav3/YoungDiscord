@@ -236,11 +236,21 @@ async fn session(tx: &UnboundedSender<RemoteAuthEvent>) -> Result<()> {
 
 async fn login_with_captcha(ticket: &str, tx: &UnboundedSender<RemoteAuthEvent>) -> Result<String> {
     let mut solution: Option<CaptchaSolution> = None;
+    let mut last_errors: Vec<String> = Vec::new();
 
     for _ in 0..3 {
         match login_ticket(ticket, solution.as_ref()).await? {
             LoginOutcome::Token(encrypted) => return Ok(encrypted),
             LoginOutcome::Captcha(challenge) => {
+                last_errors = challenge.errors.clone();
+                debug::log(&format!(
+                    "remote auth: captcha required ({})",
+                    if last_errors.is_empty() {
+                        "no error codes".to_string()
+                    } else {
+                        last_errors.join(", ")
+                    }
+                ));
                 let _ = tx.send(RemoteAuthEvent::Captcha);
 
                 let rqtoken = challenge.rqtoken.clone();
@@ -261,7 +271,14 @@ async fn login_with_captcha(ticket: &str, tx: &UnboundedSender<RemoteAuthEvent>)
         }
     }
 
-    Err(anyhow!("Discord продолжает требовать капчу"))
+    if last_errors.is_empty() {
+        Err(anyhow!("Discord продолжает требовать капчу"))
+    } else {
+        Err(anyhow!(
+            "Discord продолжает требовать капчу ({})",
+            last_errors.join(", ")
+        ))
+    }
 }
 
 enum LoginOutcome {
@@ -274,6 +291,8 @@ struct CaptchaChallenge {
     rqdata: Option<String>,
     rqtoken: Option<String>,
     session_id: Option<String>,
+    invisible: bool,
+    errors: Vec<String>,
 }
 
 struct CaptchaSolution {
@@ -341,6 +360,17 @@ fn challenge_from_body(body: &str) -> Option<CaptchaChallenge> {
     if sitekey.is_empty() {
         return None;
     }
+
+    let errors = value["captcha_key"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
     Some(CaptchaChallenge {
         sitekey,
         rqdata: value["captcha_rqdata"]
@@ -355,6 +385,8 @@ fn challenge_from_body(body: &str) -> Option<CaptchaChallenge> {
             .as_str()
             .filter(|value| !value.is_empty())
             .map(str::to_string),
+        invisible: value["should_serve_invisible"].as_bool().unwrap_or(false),
+        errors,
     })
 }
 
@@ -415,6 +447,13 @@ fn captcha_page(challenge: &CaptchaChallenge) -> String {
         .as_ref()
         .map(|value| serde_json::to_string(value).unwrap_or_else(|_| "null".into()))
         .unwrap_or_else(|| "null".into());
+    let size = if challenge.invisible {
+        "'invisible'"
+    } else {
+        "'normal'"
+    };
+    let invisible = challenge.invisible;
+    let has_rqdata = challenge.rqdata.is_some();
 
     format!(
         r#"<!doctype html>
@@ -444,9 +483,10 @@ fn captcha_page(challenge: &CaptchaChallenge) -> String {
 </main>
 <script>
   function ycLoad() {{
-    hcaptcha.render('box', {{
+    var widget = hcaptcha.render('box', {{
       sitekey: {sitekey},
-      rqdata: {rqdata},
+      theme: 'dark',
+      size: {size},
       callback: function (token) {{
         document.getElementById('status').textContent = 'Готово! Вернитесь в YoungDiscord.';
         fetch('/token', {{
@@ -456,6 +496,12 @@ fn captcha_page(challenge: &CaptchaChallenge) -> String {
         }});
       }}
     }});
+    if ({has_rqdata}) {{
+      hcaptcha.setData(widget, {{ rqdata: {rqdata} }});
+    }}
+    if ({invisible}) {{
+      hcaptcha.execute(widget);
+    }}
   }}
 </script>
 </body>
@@ -582,6 +628,8 @@ mod tests {
         assert_eq!(challenge.sitekey, "abc");
         assert_eq!(challenge.rqdata.as_deref(), Some("rq"));
         assert_eq!(challenge.session_id.as_deref(), Some("sess"));
+        assert!(!challenge.invisible);
+        assert_eq!(challenge.errors, vec!["captcha-required".to_string()]);
         assert!(challenge.rqtoken.is_none());
 
         assert!(challenge_from_body(r#"{"message":"nope"}"#).is_none());
@@ -591,14 +639,34 @@ mod tests {
     fn captcha_page_contains_the_widget_and_callback() {
         let challenge = CaptchaChallenge {
             sitekey: "sk-123".into(),
-            rqdata: None,
+            rqdata: Some("rq-data".into()),
             rqtoken: None,
             session_id: None,
+            invisible: false,
+            errors: Vec::new(),
         };
         let html = captcha_page(&challenge);
         assert!(html.contains("sk-123"));
         assert!(html.contains("hcaptcha.render"));
+        assert!(html.contains("hcaptcha.setData"));
+        assert!(html.contains("rq-data"));
+        assert!(html.contains("size: 'normal'"));
         assert!(html.contains("/token"));
+    }
+
+    #[test]
+    fn invisible_challenge_uses_invisible_widget() {
+        let challenge = CaptchaChallenge {
+            sitekey: "sk".into(),
+            rqdata: None,
+            rqtoken: None,
+            session_id: None,
+            invisible: true,
+            errors: Vec::new(),
+        };
+        let html = captcha_page(&challenge);
+        assert!(html.contains("size: 'invisible'"));
+        assert!(html.contains("hcaptcha.execute"));
     }
 
     #[test]
@@ -619,6 +687,8 @@ mod tests {
             rqdata: None,
             rqtoken: None,
             session_id: None,
+            invisible: false,
+            errors: Vec::new(),
         };
 
         let port = {
