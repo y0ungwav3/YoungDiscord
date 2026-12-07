@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -27,8 +29,20 @@ pub async fn run(
     session_id: String,
     token: String,
     ui_tx: UnboundedSender<AppEvent>,
+    mute: Arc<AtomicBool>,
+    deaf: Arc<AtomicBool>,
 ) {
-    if let Err(err) = session(&endpoint, &server_id, &user_id, &session_id, &token, &ui_tx).await
+    if let Err(err) = session(
+        &endpoint,
+        &server_id,
+        &user_id,
+        &session_id,
+        &token,
+        &ui_tx,
+        &mute,
+        &deaf,
+    )
+    .await
     {
         debug::log(&format!("voice: {err:#}"));
         let _ = ui_tx.send(AppEvent::VoiceStatus(format!("голос: {err:#}")));
@@ -42,6 +56,8 @@ async fn session(
     session_id: &str,
     token: &str,
     ui_tx: &UnboundedSender<AppEvent>,
+    mute: &Arc<AtomicBool>,
+    deaf: &Arc<AtomicBool>,
 ) -> Result<()> {
     let host = endpoint
         .trim_start_matches("wss://")
@@ -196,6 +212,7 @@ async fn session(
         }),
     )
     .await?;
+    let mut speaking = true;
 
     let mut heartbeat = tokio::time::interval(Duration::from_millis(heartbeat_ms));
     heartbeat.tick().await;
@@ -245,6 +262,23 @@ async fn session(
                 }
             } => {
                 if let Some(samples) = pcm {
+                    let muted = mute.load(Ordering::Relaxed);
+                    if muted != !speaking {
+                        send_json(
+                            &mut sink,
+                            json!({
+                                "op": 5,
+                                "d": { "speaking": if muted { 0 } else { 1 }, "delay": 0, "ssrc": ssrc }
+                            }),
+                        )
+                        .await?;
+                        speaking = !muted;
+                    }
+
+                    if muted {
+                        continue;
+                    }
+
                     if let (Some(cipher), Some(encoder)) = (cipher.as_mut(), encoder.as_mut()) {
                         let mut encoded = vec![0u8; 4000];
                         if let Ok(len) = encoder.encode(&samples, &mut encoded) {
@@ -270,7 +304,9 @@ async fn session(
                                 let mut pcm = vec![0i16; 5760];
                                 if let Ok(len) = decoder.decode(payload, &mut pcm, false) {
                                     pcm.truncate(len);
-                                    let _ = playback.frames.send(pcm);
+                                    if !deaf.load(Ordering::Relaxed) {
+                                        let _ = playback.frames.send(pcm);
+                                    }
                                 }
                             }
                         }

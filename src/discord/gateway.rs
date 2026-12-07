@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -297,6 +299,8 @@ async fn drive_session(
     let mut my_user_id = String::new();
     let mut voice_session_id: Option<String> = None;
     let mut voice_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let voice_mute = Arc::new(AtomicBool::new(false));
+    let voice_deaf = Arc::new(AtomicBool::new(false));
 
     let mut heartbeat = tokio::time::interval(Duration::from_millis(heartbeat_ms));
     heartbeat.tick().await; // the first tick fires immediately
@@ -544,6 +548,8 @@ async fn drive_session(
                                                         session_id,
                                                         token,
                                                         ui,
+                                                        voice_mute.clone(),
+                                                        voice_deaf.clone(),
                                                     ),
                                                 ));
                                             }
@@ -652,6 +658,8 @@ async fn drive_session(
                         self_mute,
                         self_deaf,
                     }) => {
+                        voice_mute.store(self_mute, Ordering::Relaxed);
+                        voice_deaf.store(self_deaf, Ordering::Relaxed);
                         send_json(&mut sink, json!({
                             "op": 4,
                             "d": {
@@ -668,6 +676,8 @@ async fn drive_session(
                         self_mute,
                         self_deaf,
                     }) => {
+                        voice_mute.store(self_mute, Ordering::Relaxed);
+                        voice_deaf.store(self_deaf, Ordering::Relaxed);
                         send_json(&mut sink, json!({
                             "op": 4,
                             "d": {
@@ -692,6 +702,8 @@ async fn drive_session(
                             handle.abort();
                         }
                         voice_session_id = None;
+                        voice_mute.store(false, Ordering::Relaxed);
+                        voice_deaf.store(false, Ordering::Relaxed);
                     }
                     Some(command) => handle_command(command, rest, ui_tx),
                     None => return Ok(SessionEnd {
