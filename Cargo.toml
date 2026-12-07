@@ -1,0 +1,26 @@
+[package]
+name = "discord-tui"
+version = "0.1.0"
+edition = "2021"
+description = "A terminal client for Discord, written in Rust"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+crossterm = "0.28"
+futures-util = "0.3"
+keyring = { version = "4", features = ["v1"] }
+rand = "0.8"
+ratatui = "0.29"
+reqwest = { version = "0.12", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
+toml = "0.8"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

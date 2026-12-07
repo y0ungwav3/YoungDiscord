@@ -1,0 +1,4 @@
+# Copy this file to config.toml and paste your token.
+# For a bot token set bot = true.
+token = "your-token-here"
+bot = false
