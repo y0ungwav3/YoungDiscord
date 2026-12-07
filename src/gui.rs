@@ -537,6 +537,17 @@ impl Gui {
                     ui.add_space(10.0);
                     for (index, guild) in app.guilds.iter().enumerate() {
                         let selected = index == app.guild_idx;
+                        let unread = guild
+                            .channels
+                            .iter()
+                            .any(|channel| app.unread_channels.contains(&channel.id));
+                        let mentions: u32 = guild
+                            .channels
+                            .iter()
+                            .map(|channel| {
+                                app.mention_counts.get(&channel.id).copied().unwrap_or(0)
+                            })
+                            .sum();
                         let (rect, response) = ui.allocate_exact_size(
                             egui::vec2(ui.available_width(), 52.0),
                             egui::Sense::click(),
@@ -565,6 +576,38 @@ impl Gui {
                                 egui::vec2(4.0, 36.0),
                             );
                             ui.painter().rect_filled(pill, 2.0, egui::Color32::WHITE);
+                        }
+
+                        if mentions > 0 {
+                            let text = if mentions > 99 {
+                                "99+".to_string()
+                            } else {
+                                mentions.to_string()
+                            };
+                            let galley = ui.painter().layout_no_wrap(
+                                text,
+                                bold(11.0),
+                                egui::Color32::WHITE,
+                            );
+                            let width = galley.size().x.max(12.0) + 8.0;
+                            let badge = egui::Rect::from_center_size(
+                                egui::pos2(center.x + 16.0, center.y + 16.0),
+                                egui::vec2(width, 16.0),
+                            );
+                            ui.painter().rect_filled(badge, 8.0, RED);
+                            ui.painter().galley(
+                                badge.center() - galley.size() / 2.0,
+                                galley,
+                                egui::Color32::WHITE,
+                            );
+                        } else if unread {
+                            let dot = egui::pos2(center.x + 16.0, center.y + 16.0);
+                            ui.painter().circle_filled(dot, 5.0, RAIL_BG);
+                            ui.painter().circle_filled(
+                                dot,
+                                3.5,
+                                egui::Color32::WHITE,
+                            );
                         }
 
                         ui.painter().text(
@@ -678,11 +721,19 @@ impl Gui {
 
                     for (index, channel) in app.channels().iter().enumerate() {
                         let prefix = if matches!(channel.kind, 1 | 3) { "@" } else { "#" };
+                        let unread = app.unread_channels.contains(&channel.id);
+                        let mentions = app
+                            .mention_counts
+                            .get(&channel.id)
+                            .copied()
+                            .unwrap_or(0);
                         if sidebar_row(
                             ui,
                             index == app.channel_idx,
                             &channel.display_name(),
                             prefix,
+                            unread,
+                            mentions,
                         )
                         .clicked()
                         {
@@ -1325,6 +1376,9 @@ fn demo_app() -> App {
         name: "Алиса".into(),
         at: std::time::Instant::now(),
     });
+    app.unread_channels.insert("c2".into());
+    app.mention_counts.insert("c3".into(), 2);
+    app.unread_channels.insert("c4".into());
 
     app
 }
@@ -2036,7 +2090,14 @@ fn message_layout(text: &str, size: f32) -> egui::text::LayoutJob {
     job
 }
 
-fn sidebar_row(ui: &mut egui::Ui, selected: bool, label: &str, prefix: &str) -> egui::Response {
+fn sidebar_row(
+    ui: &mut egui::Ui,
+    selected: bool,
+    label: &str,
+    prefix: &str,
+    unread: bool,
+    mentions: u32,
+) -> egui::Response {
     let height = 30.0;
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), height),
@@ -2066,12 +2127,40 @@ fn sidebar_row(ui: &mut egui::Ui, selected: bool, label: &str, prefix: &str) -> 
         FontId::proportional(15.0),
         if selected {
             egui::Color32::WHITE
+        } else if unread {
+            TEXT
         } else if response.hovered() {
             TEXT
         } else {
             MUTED
         },
     );
+
+    if mentions > 0 {
+        let text = if mentions > 99 {
+            "99+".to_string()
+        } else {
+            mentions.to_string()
+        };
+        let galley = painter.layout_no_wrap(text, bold(11.0), egui::Color32::WHITE);
+        let width = galley.size().x.max(12.0) + 8.0;
+        let badge = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 14.0 - width / 2.0, rect.center().y),
+            egui::vec2(width, 16.0),
+        );
+        painter.rect_filled(badge, 8.0, RED);
+        painter.galley(
+            badge.center() - galley.size() / 2.0,
+            galley,
+            egui::Color32::WHITE,
+        );
+    } else if unread {
+        painter.circle_filled(
+            egui::pos2(rect.right() - 14.0, rect.center().y),
+            3.5,
+            egui::Color32::WHITE,
+        );
+    }
 
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

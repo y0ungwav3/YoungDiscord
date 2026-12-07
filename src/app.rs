@@ -101,6 +101,8 @@ pub struct App {
     pub typing: Option<TypingState>,
     /// Presences that arrived before the guild list.
     pub pending_presences: HashMap<String, HashMap<String, PresenceInfo>>,
+    pub unread_channels: HashSet<String>,
+    pub mention_counts: HashMap<String, u32>,
 }
 
 impl Default for App {
@@ -126,6 +128,8 @@ impl App {
             history_exhausted: false,
             typing: None,
             pending_presences: HashMap::new(),
+            unread_channels: HashSet::new(),
+            mention_counts: HashMap::new(),
         }
     }
 
@@ -392,14 +396,30 @@ impl App {
                 }
             }
             AppEvent::Message(message) => {
-                if self.current_channel.as_deref() != Some(message.channel_id.as_str()) {
+                let is_current =
+                    self.current_channel.as_deref() == Some(message.channel_id.as_str());
+
+                if is_current {
+                    let channel_id = message.channel_id.clone();
+                    self.unread_channels.remove(&channel_id);
+                    self.mention_counts.remove(&channel_id);
+                    self.typing = None;
+                    if !self.messages.iter().any(|existing| existing.id == message.id) {
+                        self.messages.push(message);
+                    }
                     return;
                 }
-                if self.messages.iter().any(|existing| existing.id == message.id) {
-                    return;
+
+                self.unread_channels.insert(message.channel_id.clone());
+
+                if let Some(me) = self.user.as_ref().map(|user| user.id.clone()) {
+                    if message.author.id != me && mentions_user(&message.content, &me) {
+                        *self
+                            .mention_counts
+                            .entry(message.channel_id.clone())
+                            .or_insert(0) += 1;
+                    }
                 }
-                self.messages.push(message);
-                self.typing = None;
             }
             AppEvent::MessageUpdate(message) => {
                 if self.current_channel.as_deref() != Some(message.channel_id.as_str()) {
@@ -619,6 +639,8 @@ impl App {
         self.current_channel = Some(channel_id.clone());
         self.last_channel_id = Some(channel_id.clone());
         self.messages.clear();
+        self.unread_channels.remove(&channel_id);
+        self.mention_counts.remove(&channel_id);
         self.loading_history = false;
         self.history_exhausted = false;
         self.typing = None;
@@ -637,6 +659,13 @@ impl App {
             channel_id: self.last_channel_id.clone(),
         });
     }
+}
+
+fn mentions_user(content: &str, user_id: &str) -> bool {
+    if user_id.is_empty() {
+        return false;
+    }
+    content.contains(&format!("<@{user_id}>")) || content.contains(&format!("<@!{user_id}>"))
 }
 
 /// Sort channels so that channels inside a category follow that category.
@@ -660,4 +689,15 @@ fn sort_channels(channels: &mut [Channel]) {
             .unwrap_or(b.position);
         key_a.cmp(&key_b).then(a.position.cmp(&b.position))
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn detects_user_mentions() {
+        assert!(super::mentions_user("привет <@123>", "123"));
+        assert!(super::mentions_user("привет <@!123>", "123"));
+        assert!(!super::mentions_user("привет <@1234>", "123"));
+        assert!(!super::mentions_user("привет", ""));
+    }
 }
