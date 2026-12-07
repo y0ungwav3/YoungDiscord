@@ -72,6 +72,60 @@ impl Channel {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct Attachment {
+    #[allow(dead_code)]
+    pub id: String,
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub content_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Embed {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default, rename = "type")]
+    #[allow(dead_code)]
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Emoji {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+impl Emoji {
+    pub fn display(&self) -> String {
+        match (&self.name, &self.id) {
+            (Some(name), Some(_)) => format!(":{name}:"),
+            (Some(name), None) => name.clone(),
+            _ => "?".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Reaction {
+    #[serde(default)]
+    pub count: u32,
+    #[serde(default)]
+    pub me: bool,
+    pub emoji: Emoji,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct Message {
     pub id: String,
     pub channel_id: String,
@@ -81,8 +135,37 @@ pub struct Message {
     #[serde(default)]
     pub timestamp: String,
     #[serde(default)]
+    pub edited_timestamp: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub embeds: Vec<Embed>,
+    #[serde(default)]
+    pub reactions: Vec<Reaction>,
+    #[serde(default)]
     #[allow(dead_code)]
     pub referenced_message: Option<Box<Message>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeletedMessage {
+    pub id: String,
+    pub channel_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TypingMember {
+    #[serde(default)]
+    pub user: Option<User>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TypingPayload {
+    pub channel_id: String,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub member: Option<TypingMember>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

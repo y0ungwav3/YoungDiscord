@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::ListState;
@@ -22,6 +24,12 @@ pub struct Guild {
     pub loaded: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct TypingState {
+    pub name: String,
+    pub at: Instant,
+}
+
 #[derive(Debug)]
 pub enum AppEvent {
     Status(String),
@@ -37,8 +45,19 @@ pub enum AppEvent {
     History {
         channel_id: String,
         messages: Vec<Message>,
+        older: bool,
     },
     Message(Message),
+    MessageUpdate(Message),
+    MessageDelete {
+        channel_id: String,
+        message_id: String,
+    },
+    Typing {
+        channel_id: String,
+        user_id: String,
+        name: Option<String>,
+    },
     Error(String),
     Fatal(String),
 }
@@ -64,6 +83,13 @@ pub struct App {
     /// Last opened server and channel, restored across restarts.
     pub last_guild_id: Option<String>,
     pub last_channel_id: Option<String>,
+    pub loading_history: bool,
+    pub history_exhausted: bool,
+    /// Height of the rendered chat on the last draw. Used to keep the viewport
+    /// stable when older messages are prepended.
+    pub total_lines: usize,
+    pub adjust_scroll_on_next_draw: bool,
+    pub typing: Option<TypingState>,
 }
 
 impl Default for App {
@@ -94,6 +120,11 @@ impl App {
             show_help: false,
             last_guild_id: saved.guild_id,
             last_channel_id: saved.channel_id,
+            loading_history: false,
+            history_exhausted: false,
+            total_lines: 0,
+            adjust_scroll_on_next_draw: false,
+            typing: None,
         }
     }
 
@@ -176,10 +207,40 @@ impl App {
             AppEvent::History {
                 channel_id,
                 messages,
+                older,
             } => {
-                if self.current_channel.as_deref() == Some(channel_id.as_str()) {
+                if self.current_channel.as_deref() != Some(channel_id.as_str()) {
+                    return;
+                }
+
+                if older {
+                    self.loading_history = false;
+                    if messages.is_empty() {
+                        self.history_exhausted = true;
+                        return;
+                    }
+
+                    let existing: HashSet<String> =
+                        self.messages.iter().map(|message| message.id.clone()).collect();
+                    let mut fresh: Vec<Message> = messages
+                        .into_iter()
+                        .filter(|message| !existing.contains(&message.id))
+                        .collect();
+
+                    if fresh.is_empty() {
+                        self.history_exhausted = true;
+                        return;
+                    }
+
+                    fresh.append(&mut self.messages);
+                    self.messages = fresh;
+                    self.adjust_scroll_on_next_draw = true;
+                } else {
+                    self.loading_history = false;
+                    self.history_exhausted = messages.len() < 50;
                     self.messages = messages;
                     self.scroll = 0;
+                    self.total_lines = 0;
                 }
             }
             AppEvent::Message(message) => {
@@ -190,6 +251,49 @@ impl App {
                     return;
                 }
                 self.messages.push(message);
+                self.typing = None;
+            }
+            AppEvent::MessageUpdate(message) => {
+                if self.current_channel.as_deref() != Some(message.channel_id.as_str()) {
+                    return;
+                }
+                if let Some(slot) = self
+                    .messages
+                    .iter_mut()
+                    .find(|existing| existing.id == message.id)
+                {
+                    *slot = message;
+                }
+            }
+            AppEvent::MessageDelete {
+                channel_id,
+                message_id,
+            } => {
+                if self.current_channel.as_deref() != Some(channel_id.as_str()) {
+                    return;
+                }
+                self.messages.retain(|message| message.id != message_id);
+            }
+            AppEvent::Typing {
+                channel_id,
+                user_id,
+                name,
+            } => {
+                if self.current_channel.as_deref() != Some(channel_id.as_str()) {
+                    return;
+                }
+                let name = name
+                    .or_else(|| {
+                        self.messages
+                            .iter()
+                            .find(|message| message.author.id == user_id)
+                            .map(|message| message.author.display_name())
+                    })
+                    .unwrap_or_else(|| "кто-то".to_string());
+                self.typing = Some(TypingState {
+                    name,
+                    at: Instant::now(),
+                });
             }
             AppEvent::Error(error) => {
                 crate::debug::log(&format!("app error: {error}"));
@@ -284,6 +388,11 @@ impl App {
         self.last_channel_id = Some(channel_id.clone());
         self.messages.clear();
         self.scroll = 0;
+        self.total_lines = 0;
+        self.loading_history = false;
+        self.history_exhausted = false;
+        self.adjust_scroll_on_next_draw = false;
+        self.typing = None;
         self.persist_selection();
         let _ = tx.send(ClientCommand::FetchMessages { channel_id });
     }
@@ -362,9 +471,12 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1, tx),
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1, tx),
             KeyCode::Enter => self.activate(tx),
-            KeyCode::PageUp => self.scroll = (self.scroll + 5).min(self.max_scroll),
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(5),
-            KeyCode::Home => self.scroll = self.max_scroll,
+            KeyCode::PageUp => self.scroll_up(3, tx),
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(3),
+            KeyCode::Home => {
+                self.scroll = self.max_scroll;
+                self.maybe_load_older(tx);
+            }
             KeyCode::End => self.scroll = 0,
             KeyCode::Char('r') => self.refresh(tx),
             _ => {}
@@ -445,6 +557,26 @@ impl App {
         if let Some(channel_id) = self.current_channel.clone() {
             let _ = tx.send(ClientCommand::FetchMessages { channel_id });
         }
+    }
+
+    fn scroll_up(&mut self, amount: usize, tx: &UnboundedSender<ClientCommand>) {
+        self.scroll = (self.scroll + amount).min(self.max_scroll);
+        self.maybe_load_older(tx);
+    }
+
+    /// Loads the next older page when the user is already at the top.
+    fn maybe_load_older(&mut self, tx: &UnboundedSender<ClientCommand>) {
+        if self.loading_history || self.history_exhausted || self.scroll < self.max_scroll {
+            return;
+        }
+        let Some(channel_id) = self.current_channel.clone() else {
+            return;
+        };
+        let Some(before) = self.messages.first().map(|message| message.id.clone()) else {
+            return;
+        };
+        self.loading_history = true;
+        let _ = tx.send(ClientCommand::FetchOlder { channel_id, before });
     }
 }
 

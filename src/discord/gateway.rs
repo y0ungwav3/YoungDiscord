@@ -28,6 +28,7 @@ pub enum ClientCommand {
     FetchGuilds,
     FetchChannels { guild_id: String },
     FetchMessages { channel_id: String },
+    FetchOlder { channel_id: String, before: String },
     SendMessage { channel_id: String, content: String },
 }
 
@@ -318,6 +319,38 @@ async fn drive_session(
                                             let _ = ui_tx.send(AppEvent::Message(message));
                                         }
                                     }
+                                    "MESSAGE_UPDATE" => {
+                                        if let Ok(message) =
+                                            serde_json::from_value::<Message>(data.clone())
+                                        {
+                                            let _ = ui_tx.send(AppEvent::MessageUpdate(message));
+                                        }
+                                    }
+                                    "MESSAGE_DELETE" => {
+                                        if let Ok(deleted) =
+                                            serde_json::from_value::<DeletedMessage>(data.clone())
+                                        {
+                                            let _ = ui_tx.send(AppEvent::MessageDelete {
+                                                channel_id: deleted.channel_id,
+                                                message_id: deleted.id,
+                                            });
+                                        }
+                                    }
+                                    "TYPING_START" => {
+                                        if let Ok(typing) =
+                                            serde_json::from_value::<TypingPayload>(data.clone())
+                                        {
+                                            let name = typing
+                                                .member
+                                                .and_then(|member| member.user)
+                                                .map(|user| user.display_name());
+                                            let _ = ui_tx.send(AppEvent::Typing {
+                                                channel_id: typing.channel_id,
+                                                user_id: typing.user_id,
+                                                name,
+                                            });
+                                        }
+                                    }
                                     _ => {}
                                 }
                             }
@@ -455,10 +488,26 @@ fn handle_command(command: ClientCommand, rest: &Rest, ui_tx: &UnboundedSender<A
                         let _ = ui_tx.send(AppEvent::History {
                             channel_id,
                             messages,
+                            older: false,
                         });
                     }
                     Err(err) => {
                         let _ = ui_tx.send(AppEvent::Error(format!("history: {err:#}")));
+                    }
+                }
+            }
+            ClientCommand::FetchOlder { channel_id, before } => {
+                match rest.channel_messages_before(&channel_id, &before, 50).await {
+                    Ok(mut messages) => {
+                        messages.reverse();
+                        let _ = ui_tx.send(AppEvent::History {
+                            channel_id,
+                            messages,
+                            older: true,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = ui_tx.send(AppEvent::Error(format!("older history: {err:#}")));
                     }
                 }
             }

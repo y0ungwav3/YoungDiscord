@@ -150,6 +150,16 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         lines.push(Line::from(Span::styled(hint, Style::default().fg(MUTED))));
     }
 
+    // Prepending an older page grows the content above the viewport; keep the
+    // same messages on screen by shifting the scroll offset by the growth.
+    if app.adjust_scroll_on_next_draw {
+        app.scroll = app
+            .scroll
+            .saturating_add(lines.len().saturating_sub(app.total_lines));
+        app.adjust_scroll_on_next_draw = false;
+    }
+    app.total_lines = lines.len();
+
     let height = inner.height as usize;
     let max_scroll = lines.len().saturating_sub(height);
     app.max_scroll = max_scroll;
@@ -163,10 +173,21 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_input(frame: &mut Frame, app: &mut App, area: Rect) {
+    if app
+        .typing
+        .as_ref()
+        .map(|typing| typing.at.elapsed().as_secs() >= 8)
+        .unwrap_or(false)
+    {
+        app.typing = None;
+    }
+
     let title = if app.editing {
-        " Message — Enter to send, Esc to cancel "
+        " Message — Enter to send, Esc to cancel ".to_string()
+    } else if let Some(typing) = &app.typing {
+        format!(" {} печатает… ", truncate_chars(&typing.name, 40))
     } else {
-        " Message — press i to type "
+        " Message — press i to type ".to_string()
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -234,6 +255,13 @@ fn draw_status(frame: &mut Frame, app: &mut App, area: Rect) {
         ));
     }
 
+    if app.loading_history {
+        spans.push(Span::styled(
+            "  · loading older messages…",
+            Style::default().fg(MUTED),
+        ));
+    }
+
     let hints = "Tab focus · ↑↓ select · Enter open · i type · PgUp/PgDn scroll · ? help · q quit";
     spans.push(Span::styled(
         format!("   {hints}"),
@@ -261,7 +289,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         Line::from("  Enter             open channel / start typing"),
         Line::from("  i                 start typing"),
         Line::from("  Esc               stop typing"),
-        Line::from("  PgUp / PgDn       scroll the chat"),
+        Line::from("  PgUp / PgDn       scroll the chat (PgUp at the top loads older)"),
         Line::from("  Home / End        jump to the oldest / newest message"),
         Line::from("  r                 reload channels and history"),
         Line::from("  q / Ctrl-C        quit"),
@@ -304,40 +332,145 @@ fn build_chat_lines(messages: &[Message], width: usize) -> Vec<Line<'static>> {
         let prefix_len = time.chars().count() + 1 + name.chars().count() + 2;
         let indent = " ".repeat(prefix_len.min(width.saturating_sub(8)));
 
-        let text = if message.content.trim().is_empty() {
-            "(no text content)".to_string()
-        } else {
-            message.content.clone()
-        };
+        if let Some(reply) = &message.referenced_message {
+            let reply_author = truncate_chars(&reply.author.display_name(), 24);
+            let reply_text = snippet(&reply.content, width.saturating_sub(12));
+            lines.push(Line::from(Span::styled(
+                format!("  ↳ {reply_author}: {reply_text}"),
+                Style::default().fg(Color::Rgb(120, 126, 136)),
+            )));
+        }
 
-        let mut first = true;
-        for part in text.split('\n') {
-            let available = width.saturating_sub(prefix_len).max(8);
-            for chunk in wrap(part, available) {
-                if first {
-                    lines.push(Line::from(vec![
-                        Span::styled(format!("{time} "), Style::default().fg(Color::Rgb(120, 126, 136))),
-                        Span::styled(
-                            name.clone(),
-                            Style::default().fg(color).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::raw("  "),
-                        Span::raw(chunk),
-                    ]));
-                    first = false;
-                } else {
-                    lines.push(Line::from(vec![
-                        Span::raw(indent.clone()),
-                        Span::raw(chunk),
-                    ]));
+        if message.content.trim().is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{time} "),
+                    Style::default().fg(Color::Rgb(120, 126, 136)),
+                ),
+                Span::styled(
+                    name.clone(),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled("(no text content)", Style::default().fg(MUTED)),
+            ]));
+        } else {
+            let mut first = true;
+            for part in message.content.split('\n') {
+                let available = width.saturating_sub(prefix_len).max(8);
+                for chunk in wrap(part, available) {
+                    if first {
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                format!("{time} "),
+                                Style::default().fg(Color::Rgb(120, 126, 136)),
+                            ),
+                            Span::styled(
+                                name.clone(),
+                                Style::default().fg(color).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::raw("  "),
+                            Span::raw(chunk),
+                        ]));
+                        first = false;
+                    } else {
+                        lines.push(Line::from(vec![
+                            Span::raw(indent.clone()),
+                            Span::raw(chunk),
+                        ]));
+                    }
                 }
             }
+        }
+
+        if message.edited_timestamp.is_some() {
+            if let Some(last) = lines.last_mut() {
+                last.spans.push(Span::styled(
+                    " (edited)",
+                    Style::default()
+                        .fg(Color::Rgb(110, 115, 125))
+                        .add_modifier(Modifier::DIM),
+                ));
+            }
+        }
+
+        for attachment in &message.attachments {
+            let icon = match attachment.content_type.as_deref() {
+                Some(kind) if kind.starts_with("image/") => "🖼",
+                Some(kind) if kind.starts_with("video/") => "🎬",
+                Some(kind) if kind.starts_with("audio/") => "🎵",
+                _ => "📎",
+            };
+            let filename = truncate_chars(&attachment.filename, width.saturating_sub(18));
+            lines.push(Line::from(Span::styled(
+                format!("  {icon} {filename} ({})", human_size(attachment.size)),
+                Style::default().fg(Color::Rgb(150, 170, 200)),
+            )));
+            if !attachment.url.is_empty() {
+                let url = truncate_chars(&attachment.url, width.saturating_sub(6));
+                lines.push(Line::from(Span::styled(
+                    format!("    {url}"),
+                    Style::default().fg(Color::Rgb(100, 106, 116)),
+                )));
+            }
+        }
+
+        for embed in &message.embeds {
+            let header = embed
+                .title
+                .clone()
+                .or_else(|| embed.description.clone())
+                .or_else(|| embed.url.clone())
+                .unwrap_or_default()
+                .replace('\n', " ");
+            if !header.trim().is_empty() {
+                let text = truncate_chars(&header, width.saturating_sub(6));
+                lines.push(Line::from(Span::styled(
+                    format!("  │ {text}"),
+                    Style::default().fg(Color::Rgb(165, 155, 225)),
+                )));
+            }
+        }
+
+        if !message.reactions.is_empty() {
+            let mut spans = vec![Span::raw("  ")];
+            for (index, reaction) in message.reactions.iter().enumerate() {
+                if index > 0 {
+                    spans.push(Span::raw("   "));
+                }
+                let style = if reaction.me {
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Rgb(140, 146, 156))
+                };
+                spans.push(Span::styled(
+                    format!("{} {}", reaction.emoji.display(), reaction.count),
+                    style,
+                ));
+            }
+            lines.push(Line::from(spans));
         }
 
         lines.push(Line::from(""));
     }
 
     lines
+}
+
+fn snippet(text: &str, max: usize) -> String {
+    let line = text.split('\n').next().unwrap_or("");
+    truncate_chars(line, max)
+}
+
+fn human_size(bytes: u64) -> String {
+    let value = bytes as f64;
+    if value >= 1024.0 * 1024.0 {
+        format!("{:.1} MB", value / (1024.0 * 1024.0))
+    } else if value >= 1024.0 {
+        format!("{:.1} KB", value / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn wrap(text: &str, width: usize) -> Vec<String> {
@@ -423,7 +556,7 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
 
 #[cfg(test)]
 mod tests {
-    use super::wrap;
+    use super::{human_size, snippet, wrap};
 
     #[test]
     fn wraps_on_spaces() {
@@ -439,13 +572,25 @@ mod tests {
     fn keeps_empty_text() {
         assert_eq!(wrap("", 10), vec![""]);
     }
+
+    #[test]
+    fn formats_attachment_sizes() {
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(2048), "2.0 KB");
+        assert_eq!(human_size(3 * 1024 * 1024), "3.0 MB");
+    }
+
+    #[test]
+    fn snippet_takes_the_first_line() {
+        assert_eq!(snippet("first\nsecond", 20), "first");
+    }
 }
 
 #[cfg(test)]
 mod render_tests {
     use super::draw;
     use crate::app::{App, Guild};
-    use crate::discord::model::{Channel, Message, User};
+    use crate::discord::model::{Attachment, Channel, Message, User};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -484,6 +629,16 @@ mod render_tests {
             author: user(),
             content: "hello from the test".into(),
             timestamp: "2026-12-08T10:00:00+00:00".into(),
+            edited_timestamp: Some("2026-12-08T10:01:00+00:00".into()),
+            attachments: vec![Attachment {
+                id: "a1".into(),
+                filename: "log.txt".into(),
+                size: 2048,
+                url: "https://cdn.example/log.txt".into(),
+                content_type: None,
+            }],
+            embeds: Vec::new(),
+            reactions: Vec::new(),
             referenced_message: None,
         }];
 
@@ -499,5 +654,8 @@ mod render_tests {
         assert!(screen.contains("hello from the test"), "message missing:\n{screen}");
         assert!(screen.contains("alice"), "author missing:\n{screen}");
         assert!(screen.contains("online"), "status missing:\n{screen}");
+        assert!(screen.contains("log.txt"), "attachment missing:\n{screen}");
+        assert!(screen.contains("2.0 KB"), "attachment size missing:\n{screen}");
+        assert!(screen.contains("(edited)"), "edited marker missing:\n{screen}");
     }
 }

@@ -128,6 +128,22 @@ impl Rest {
         .await
     }
 
+    /// Older page: returns the `limit` messages immediately before `before`.
+    pub async fn channel_messages_before(
+        &self,
+        channel_id: &str,
+        before: &str,
+        limit: u16,
+    ) -> Result<Vec<Message>> {
+        Self::json(
+            self.request(
+                Method::GET,
+                &format!("/channels/{channel_id}/messages?before={before}&limit={limit}"),
+            ),
+        )
+        .await
+    }
+
     pub async fn send_message(&self, channel_id: &str, content: &str) -> Result<Message> {
         Self::json(
             self.request(Method::POST, &format!("/channels/{channel_id}/messages"))
