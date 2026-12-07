@@ -3,9 +3,9 @@ use std::path::PathBuf;
 /// Directory for config, cached state and the saved session.
 pub fn app_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
-        return PathBuf::from(appdata).join("discord-tui");
+        return PathBuf::from(appdata).join("youngdiscord");
     }
-    std::env::temp_dir().join("discord-tui")
+    std::env::temp_dir().join("youngdiscord")
 }
 
 pub fn ensure_app_dir() {

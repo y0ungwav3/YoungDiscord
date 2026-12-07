@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 
-const KEYRING_SERVICE: &str = "discord-tui";
+const KEYRING_SERVICE: &str = "youngdiscord";
 const KEYRING_ACCOUNT: &str = "default";
 
 #[derive(Debug, Clone)]
@@ -19,7 +19,9 @@ struct FileConfig {
     bot: bool,
 }
 
-pub fn load() -> Result<Config> {
+/// Resolves a token from the CLI, environment, keyring or config file.
+/// `Ok(None)` means "no token anywhere" and the GUI shows the login screen.
+pub fn try_load() -> Result<Option<Config>> {
     let mut token: Option<String> = None;
     let mut is_bot = false;
     let mut save_token = false;
@@ -50,7 +52,7 @@ pub fn load() -> Result<Config> {
             Ok(()) => println!("Token removed from the system keyring."),
             Err(err) => println!("Could not remove the token: {err}"),
         }
-        std::process::exit(0);
+        return Ok(None);
     }
 
     let file_config = read_config_file()?;
@@ -75,10 +77,10 @@ pub fn load() -> Result<Config> {
         is_bot |= file.bot;
     }
 
-    let mut token = token
-        .ok_or_else(|| anyhow!("no Discord token found.\n\n{}", help_text()))?
-        .trim()
-        .to_string();
+    let Some(mut token) = token else {
+        return Ok(None);
+    };
+    token = token.trim().to_string();
 
     // Accept tokens copied straight from the bot section of the portal.
     if let Some(stripped) = token.strip_prefix("Bot ") {
@@ -91,16 +93,17 @@ pub fn load() -> Result<Config> {
     }
 
     if save_token {
-        match keyring_entry()?.set_password(&token) {
-            Ok(()) => println!(
-                "Token saved to the system keyring (service `{KEYRING_SERVICE}`, account `{KEYRING_ACCOUNT}`)."
-            ),
-            Err(err) => return Err(anyhow!("could not save the token to the keyring: {err}")),
-        }
-        std::process::exit(0);
+        store_token(&token)?;
+        println!("Token saved to the system keyring.");
     }
 
-    Ok(Config { token, is_bot })
+    Ok(Some(Config { token, is_bot }))
+}
+
+pub fn store_token(token: &str) -> Result<()> {
+    keyring_entry()?
+        .set_password(token)
+        .context("could not store the token in the system keyring")
 }
 
 fn keyring_entry() -> Result<keyring::Entry> {
@@ -139,7 +142,7 @@ fn config_paths() -> Vec<PathBuf> {
     if let Ok(appdata) = std::env::var("APPDATA") {
         paths.push(
             PathBuf::from(appdata)
-                .join("discord-tui")
+                .join("youngdiscord")
                 .join("config.toml"),
         );
     }
@@ -150,11 +153,13 @@ fn config_paths() -> Vec<PathBuf> {
 
 fn help_text() -> String {
     format!(
-        "discord-tui — a terminal client for Discord\n\
+        "YoungDiscord — a Rust GUI client for Discord\n\
          \n\
-         Usage: discord-tui [--token <TOKEN>] [--bot] [--save-token] [--forget-token]\n\
+         Usage: youngdiscord [--token <TOKEN>] [--bot] [--save-token] [--forget-token]\n\
          \n\
-         The token is looked up in this order:\n\
+         Without a token the app opens a login screen.\n\
+         \n\
+         Token lookup order:\n\
          \x20 1. --token <TOKEN>\n\
          \x20 2. DISCORD_TOKEN environment variable\n\
          \x20 3. the system keyring (Windows Credential Manager)\n\
@@ -171,8 +176,8 @@ fn help_text() -> String {
          \n\
          Logs are written to {}",
         std::env::var("APPDATA")
-            .map(|dir| format!("{dir}\\discord-tui\\config.toml"))
-            .unwrap_or_else(|_| "%APPDATA%\\discord-tui\\config.toml".to_string()),
+            .map(|dir| format!("{dir}\\youngdiscord\\config.toml"))
+            .unwrap_or_else(|_| "%APPDATA%\\youngdiscord\\config.toml".to_string()),
         crate::debug::log_path()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "the system temp directory".to_string()),

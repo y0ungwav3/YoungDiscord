@@ -1,18 +1,17 @@
 [package]
-name = "discord-tui"
-version = "0.1.0"
+name = "youngdiscord"
+version = "0.2.0"
 edition = "2021"
-description = "A terminal client for Discord, written in Rust"
+description = "A native Rust GUI client for Discord"
 license = "MIT"
 
 [dependencies]
 anyhow = "1"
 chrono = "0.4"
-crossterm = "0.28"
+eframe = "0.38"
 futures-util = "0.3"
 keyring = { version = "4", features = ["v1"] }
 rand = "0.8"
-ratatui = "0.29"
 reqwest = { version = "0.12", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1,20 +1,10 @@
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::widgets::ListState;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::discord::gateway::ClientCommand;
 use crate::discord::model::{Channel, GuildInfo, Message, User};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Focus {
-    Guilds,
-    Channels,
-    Input,
-}
 
 #[derive(Debug, Clone)]
 pub struct Guild {
@@ -30,6 +20,7 @@ pub struct TypingState {
     pub at: Instant,
 }
 
+/// Events produced by the Discord side and consumed by the UI.
 #[derive(Debug)]
 pub enum AppEvent {
     Status(String),
@@ -62,33 +53,20 @@ pub enum AppEvent {
     Fatal(String),
 }
 
+/// UI-independent client state: servers, channels, messages and selection.
 pub struct App {
     pub user: Option<User>,
     pub status: String,
     pub guilds: Vec<Guild>,
     pub guild_idx: usize,
     pub channel_idx: usize,
-    pub guild_list_state: ListState,
-    pub channel_list_state: ListState,
     pub messages: Vec<Message>,
     pub current_channel: Option<String>,
-    pub input: String,
-    pub editing: bool,
-    pub focus: Focus,
-    pub quit: bool,
-    /// How many lines the chat pane is scrolled up from the bottom.
-    pub scroll: usize,
-    pub max_scroll: usize,
-    pub show_help: bool,
     /// Last opened server and channel, restored across restarts.
     pub last_guild_id: Option<String>,
     pub last_channel_id: Option<String>,
     pub loading_history: bool,
     pub history_exhausted: bool,
-    /// Height of the rendered chat on the last draw. Used to keep the viewport
-    /// stable when older messages are prepended.
-    pub total_lines: usize,
-    pub adjust_scroll_on_next_draw: bool,
     pub typing: Option<TypingState>,
 }
 
@@ -103,27 +81,16 @@ impl App {
         let saved = crate::state::load_state();
         Self {
             user: None,
-            status: "connecting to Discord…".into(),
+            status: "connecting…".into(),
             guilds: Vec::new(),
             guild_idx: 0,
             channel_idx: 0,
-            guild_list_state: ListState::default(),
-            channel_list_state: ListState::default(),
             messages: Vec::new(),
             current_channel: None,
-            input: String::new(),
-            editing: false,
-            focus: Focus::Guilds,
-            quit: false,
-            scroll: 0,
-            max_scroll: 0,
-            show_help: false,
             last_guild_id: saved.guild_id,
             last_channel_id: saved.channel_id,
             loading_history: false,
             history_exhausted: false,
-            total_lines: 0,
-            adjust_scroll_on_next_draw: false,
             typing: None,
         }
     }
@@ -147,6 +114,86 @@ impl App {
             .get(self.guild_idx)
             .map(|guild| guild.name.clone())
             .unwrap_or_default()
+    }
+
+    /// `Some("Alice печатает…")` while someone is typing; expires after 8 s.
+    pub fn typing_label(&mut self) -> Option<String> {
+        if self
+            .typing
+            .as_ref()
+            .map(|typing| typing.at.elapsed().as_secs() >= 8)
+            .unwrap_or(false)
+        {
+            self.typing = None;
+        }
+        self.typing
+            .as_ref()
+            .map(|typing| format!("{} печатает…", typing.name))
+    }
+
+    // ---------------------------------------------------------------- actions
+
+    pub fn select_guild(&mut self, index: usize, tx: &UnboundedSender<ClientCommand>) {
+        if index >= self.guilds.len() || index == self.guild_idx {
+            return;
+        }
+        self.guild_idx = index;
+        self.last_guild_id = self.guilds.get(index).map(|guild| guild.id.clone());
+        self.channel_idx = 0;
+        self.current_channel = None;
+        self.messages.clear();
+        self.loading_history = false;
+        self.history_exhausted = false;
+        self.typing = None;
+        self.ensure_channels(tx);
+        self.persist_selection();
+    }
+
+    pub fn select_channel(&mut self, index: usize, tx: &UnboundedSender<ClientCommand>) {
+        if index >= self.channels().len() {
+            return;
+        }
+        self.channel_idx = index;
+        self.open_selected(tx);
+    }
+
+    pub fn send(&mut self, content: &str, tx: &UnboundedSender<ClientCommand>) {
+        let content = content.trim_end();
+        if content.is_empty() {
+            return;
+        }
+        let Some(channel_id) = self.current_channel.clone() else {
+            return;
+        };
+        let _ = tx.send(ClientCommand::SendMessage {
+            channel_id,
+            content: content.to_string(),
+        });
+    }
+
+    pub fn load_older(&mut self, tx: &UnboundedSender<ClientCommand>) {
+        if self.loading_history || self.history_exhausted {
+            return;
+        }
+        let Some(channel_id) = self.current_channel.clone() else {
+            return;
+        };
+        let Some(before) = self.messages.first().map(|message| message.id.clone()) else {
+            return;
+        };
+        self.loading_history = true;
+        let _ = tx.send(ClientCommand::FetchOlder { channel_id, before });
+    }
+
+    pub fn refresh(&mut self, tx: &UnboundedSender<ClientCommand>) {
+        if let Some(guild) = self.guilds.get(self.guild_idx) {
+            let _ = tx.send(ClientCommand::FetchChannels {
+                guild_id: guild.id.clone(),
+            });
+        }
+        if let Some(channel_id) = self.current_channel.clone() {
+            let _ = tx.send(ClientCommand::FetchMessages { channel_id });
+        }
     }
 
     // ---------------------------------------------------------------- events
@@ -234,13 +281,10 @@ impl App {
 
                     fresh.append(&mut self.messages);
                     self.messages = fresh;
-                    self.adjust_scroll_on_next_draw = true;
                 } else {
                     self.loading_history = false;
                     self.history_exhausted = messages.len() < 50;
                     self.messages = messages;
-                    self.scroll = 0;
-                    self.total_lines = 0;
                 }
             }
             AppEvent::Message(message) => {
@@ -304,8 +348,6 @@ impl App {
                 self.status = format!("FATAL: {error}");
             }
         }
-
-        self.sync_list_states();
     }
 
     fn merge_guilds(&mut self, guilds: Vec<GuildInfo>, tx: &UnboundedSender<ClientCommand>) {
@@ -387,11 +429,8 @@ impl App {
         self.current_channel = Some(channel_id.clone());
         self.last_channel_id = Some(channel_id.clone());
         self.messages.clear();
-        self.scroll = 0;
-        self.total_lines = 0;
         self.loading_history = false;
         self.history_exhausted = false;
-        self.adjust_scroll_on_next_draw = false;
         self.typing = None;
         self.persist_selection();
         let _ = tx.send(ClientCommand::FetchMessages { channel_id });
@@ -407,176 +446,6 @@ impl App {
             guild_id,
             channel_id: self.last_channel_id.clone(),
         });
-    }
-
-    fn sync_list_states(&mut self) {
-        self.guild_list_state.select(if self.guilds.is_empty() {
-            None
-        } else {
-            Some(self.guild_idx.min(self.guilds.len() - 1))
-        });
-
-        let channels = self.channels().len();
-        self.channel_list_state.select(if channels == 0 {
-            None
-        } else {
-            Some(self.channel_idx.min(channels - 1))
-        });
-    }
-
-    // ---------------------------------------------------------------- keyboard
-
-    pub fn handle_key(&mut self, key: KeyEvent, tx: &UnboundedSender<ClientCommand>) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-
-        if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q')) {
-            self.quit = true;
-            return;
-        }
-
-        if self.show_help {
-            self.show_help = false;
-            return;
-        }
-
-        if self.editing {
-            match key.code {
-                KeyCode::Esc => self.editing = false,
-                KeyCode::Enter => {
-                    let content = self.input.trim_end().to_string();
-                    if let (false, Some(channel_id)) = (content.is_empty(), self.current_channel.clone()) {
-                        let _ = tx.send(ClientCommand::SendMessage {
-                            channel_id,
-                            content,
-                        });
-                        self.input.clear();
-                        self.scroll = 0;
-                    }
-                }
-                KeyCode::Backspace => {
-                    self.input.pop();
-                }
-                KeyCode::Char(ch) => self.input.push(ch),
-                _ => {}
-            }
-            return;
-        }
-
-        match key.code {
-            KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('?') => self.show_help = true,
-            KeyCode::Char('i') => self.editing = true,
-            KeyCode::Tab => self.focus = self.next_focus(),
-            KeyCode::BackTab => self.focus = self.previous_focus(),
-            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1, tx),
-            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1, tx),
-            KeyCode::Enter => self.activate(tx),
-            KeyCode::PageUp => self.scroll_up(3, tx),
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(3),
-            KeyCode::Home => {
-                self.scroll = self.max_scroll;
-                self.maybe_load_older(tx);
-            }
-            KeyCode::End => self.scroll = 0,
-            KeyCode::Char('r') => self.refresh(tx),
-            _ => {}
-        }
-    }
-
-    fn next_focus(&self) -> Focus {
-        match self.focus {
-            Focus::Guilds => Focus::Channels,
-            Focus::Channels => Focus::Input,
-            Focus::Input => Focus::Guilds,
-        }
-    }
-
-    fn previous_focus(&self) -> Focus {
-        match self.focus {
-            Focus::Guilds => Focus::Input,
-            Focus::Channels => Focus::Guilds,
-            Focus::Input => Focus::Channels,
-        }
-    }
-
-    fn move_selection(&mut self, delta: isize, tx: &UnboundedSender<ClientCommand>) {
-        match self.focus {
-            Focus::Guilds => {
-                if self.guilds.is_empty() {
-                    return;
-                }
-                let max = self.guilds.len() as isize - 1;
-                let next = (self.guild_idx as isize + delta).clamp(0, max) as usize;
-                if next != self.guild_idx {
-                    self.guild_idx = next;
-                    self.last_guild_id = self.guilds.get(next).map(|guild| guild.id.clone());
-                    self.channel_idx = 0;
-                    self.current_channel = None;
-                    self.messages.clear();
-                    self.ensure_channels(tx);
-                    self.persist_selection();
-                }
-            }
-            Focus::Channels => {
-                let count = self.channels().len();
-                if count == 0 {
-                    return;
-                }
-                let max = count as isize - 1;
-                let next = (self.channel_idx as isize + delta).clamp(0, max) as usize;
-                if next != self.channel_idx {
-                    self.channel_idx = next;
-                    self.open_selected(tx);
-                }
-            }
-            Focus::Input => {}
-        }
-    }
-
-    fn activate(&mut self, tx: &UnboundedSender<ClientCommand>) {
-        match self.focus {
-            Focus::Guilds => {
-                self.focus = Focus::Channels;
-                self.open_selected(tx);
-            }
-            Focus::Channels => {
-                self.open_selected(tx);
-                self.focus = Focus::Input;
-                self.editing = true;
-            }
-            Focus::Input => self.editing = true,
-        }
-    }
-
-    fn refresh(&mut self, tx: &UnboundedSender<ClientCommand>) {
-        if let Some(guild) = self.guilds.get(self.guild_idx) {
-            let _ = tx.send(ClientCommand::FetchChannels {
-                guild_id: guild.id.clone(),
-            });
-        }
-        if let Some(channel_id) = self.current_channel.clone() {
-            let _ = tx.send(ClientCommand::FetchMessages { channel_id });
-        }
-    }
-
-    fn scroll_up(&mut self, amount: usize, tx: &UnboundedSender<ClientCommand>) {
-        self.scroll = (self.scroll + amount).min(self.max_scroll);
-        self.maybe_load_older(tx);
-    }
-
-    /// Loads the next older page when the user is already at the top.
-    fn maybe_load_older(&mut self, tx: &UnboundedSender<ClientCommand>) {
-        if self.loading_history || self.history_exhausted || self.scroll < self.max_scroll {
-            return;
-        }
-        let Some(channel_id) = self.current_channel.clone() else {
-            return;
-        };
-        let Some(before) = self.messages.first().map(|message| message.id.clone()) else {
-            return;
-        };
-        self.loading_history = true;
-        let _ = tx.send(ClientCommand::FetchOlder { channel_id, before });
     }
 }
 

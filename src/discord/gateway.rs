@@ -204,8 +204,8 @@ async fn drive_session(
                         "intents": intents,
                         "properties": {
                             "os": std::env::consts::OS,
-                            "browser": "discord-tui",
-                            "device": "discord-tui",
+                            "browser": "youngdiscord",
+                            "device": "youngdiscord",
                         }
                     }
                 }),
