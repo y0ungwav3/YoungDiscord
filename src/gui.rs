@@ -7,7 +7,7 @@ use eframe::egui::{self, Align2, FontId, Stroke};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use crate::app::{App, AppEvent, Guild};
+use crate::app::{App, AppEvent, Guild, PresenceInfo};
 use crate::config::Config;
 use crate::discord::gateway::{self, ClientCommand};
 use crate::discord::model::{
@@ -52,6 +52,7 @@ enum ChatAction {
     Reply(ReplyTarget),
     Copy(String),
     Delete { message_id: String },
+    React { message_id: String, emoji: String },
 }
 
 enum ImageLoad {
@@ -683,46 +684,61 @@ impl Gui {
 
     fn members_panel(&self, ui: &mut egui::Ui) {
         let app = self.app.as_ref().expect("app state");
-        let members = app
-            .guilds
-            .get(app.guild_idx)
-            .map(|guild| guild.members.as_slice())
-            .unwrap_or(&[]);
+        let guild = app.guilds.get(app.guild_idx);
+        let members = guild.map(|guild| guild.members.as_slice()).unwrap_or(&[]);
+        let empty = HashMap::new();
+        let presences = guild.map(|guild| &guild.presences).unwrap_or(&empty);
 
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
+        if members.is_empty() {
             ui.add_space(12.0);
-            ui.label(
-                egui::RichText::new(format!("УЧАСТНИКИ — {}", members.len()))
-                    .font(bold(12.0))
-                    .color(MUTED),
-            );
-        });
-        ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new("УЧАСТНИКИ")
+                        .font(bold(12.0))
+                        .color(MUTED),
+                );
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(egui::RichText::new("Нет данных").small().color(DIM));
+            });
+            return;
+        }
+
+        let mut online: Vec<&Member> = members
+            .iter()
+            .filter(|member| is_online(presences, &member.user.id))
+            .collect();
+        let mut offline: Vec<&Member> = members
+            .iter()
+            .filter(|member| !is_online(presences, &member.user.id))
+            .collect();
+        online.sort_by_key(|member| member.display_name().to_lowercase());
+        offline.sort_by_key(|member| member.display_name().to_lowercase());
 
         egui::ScrollArea::vertical()
             .id_salt("members")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for member in members {
-                    ui.horizontal(|ui| {
-                        ui.add_space(10.0);
-                        let avatar = avatar_widget(ui, &member.user, 28.0);
-                        let dot = avatar.rect.right_bottom() + egui::vec2(-4.0, -4.0);
-                        ui.painter().circle_filled(dot, 5.0, SIDEBAR_BG);
-                        ui.painter().circle_filled(
-                            dot,
-                            3.5,
-                            egui::Color32::from_rgb(128, 132, 142),
-                        );
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(member.display_name())
-                                .color(egui::Color32::from_rgb(181, 186, 193)),
-                        );
-                    });
-                    ui.add_space(6.0);
-                }
+                ui.add_space(12.0);
+                member_section(
+                    ui,
+                    &format!("В СЕТИ — {}", online.len()),
+                    &online,
+                    presences,
+                    false,
+                );
+                ui.add_space(14.0);
+                member_section(
+                    ui,
+                    &format!("НЕ В СЕТИ — {}", offline.len()),
+                    &offline,
+                    presences,
+                    true,
+                );
+                ui.add_space(10.0);
             });
     }
 
@@ -820,6 +836,35 @@ impl Gui {
                         let _ = tx.send(ClientCommand::DeleteMessage {
                             channel_id: channel,
                             message_id,
+                        });
+                    }
+                }
+                ChatAction::React { message_id, emoji } => {
+                    let add = self
+                        .app
+                        .as_ref()
+                        .and_then(|app| {
+                            app.messages
+                                .iter()
+                                .find(|message| message.id == message_id)
+                        })
+                        .map(|message| {
+                            !message
+                                .reactions
+                                .iter()
+                                .any(|reaction| reaction.emoji.display() == emoji && reaction.me)
+                        })
+                        .unwrap_or(true);
+                    let channel = self
+                        .app
+                        .as_ref()
+                        .and_then(|app| app.current_channel.clone());
+                    if let (Some(channel), Some(tx)) = (channel, self.cmd_tx.as_ref()) {
+                        let _ = tx.send(ClientCommand::ToggleReaction {
+                            channel_id: channel,
+                            message_id,
+                            emoji,
+                            add,
                         });
                     }
                 }
@@ -1078,6 +1123,29 @@ fn demo_app() -> App {
         recipients: Vec::new(),
     };
 
+    let mut presences = HashMap::new();
+    presences.insert(
+        "1".to_string(),
+        PresenceInfo {
+            status: "online".into(),
+            activity: None,
+        },
+    );
+    presences.insert(
+        "100".to_string(),
+        PresenceInfo {
+            status: "online".into(),
+            activity: Some("Играет в Dota 2".into()),
+        },
+    );
+    presences.insert(
+        "200".to_string(),
+        PresenceInfo {
+            status: "idle".into(),
+            activity: Some("Слушает Spotify".into()),
+        },
+    );
+
     let mut app = App::new();
     app.user = Some(user("1", "youngwave"));
     app.status = "online".into();
@@ -1089,6 +1157,7 @@ fn demo_app() -> App {
             loaded: true,
             members: members.clone(),
             members_loaded: true,
+            presences: presences.clone(),
             channels: vec![
                 channel("c1", "general"),
                 channel("c2", "rust"),
@@ -1102,6 +1171,7 @@ fn demo_app() -> App {
             loaded: true,
             members: Vec::new(),
             members_loaded: true,
+            presences: HashMap::new(),
             channels: vec![channel("c4", "flood")],
         },
         Guild {
@@ -1111,6 +1181,7 @@ fn demo_app() -> App {
             loaded: true,
             members: Vec::new(),
             members_loaded: true,
+            presences: HashMap::new(),
             channels: vec![channel("c5", "ui")],
         },
     ];
@@ -1559,6 +1630,18 @@ fn draw_message(
         egui::Sense::click(),
     );
     response.context_menu(|ui| {
+        ui.horizontal(|ui| {
+            for emoji in ["👍", "🔥", "😂", "❤️", "🎉"] {
+                if ui.small_button(emoji).clicked() {
+                    actions.push(ChatAction::React {
+                        message_id: message.id.clone(),
+                        emoji: emoji.to_string(),
+                    });
+                    ui.close();
+                }
+            }
+        });
+        ui.separator();
         if ui.button("Ответить").clicked() {
             let snippet_text = if message.content.is_empty() {
                 "вложение".to_string()
@@ -1590,8 +1673,80 @@ fn draw_message(
     ui.add_space(if compact { 2.0 } else { 8.0 });
 }
 
-fn send_button(ui: &mut egui::Ui, enabled: bool) -> bool {
-    let size = 30.0;
+fn is_online(presences: &HashMap<String, PresenceInfo>, user_id: &str) -> bool {
+    presences
+        .get(user_id)
+        .map(|presence| presence.status != "offline")
+        .unwrap_or(false)
+}
+
+fn status_color(status: &str) -> egui::Color32 {
+    match status {
+        "online" => GREEN,
+        "idle" => YELLOW,
+        "dnd" => RED,
+        _ => egui::Color32::from_rgb(128, 132, 142),
+    }
+}
+
+fn member_section(
+    ui: &mut egui::Ui,
+    title: &str,
+    members: &[&Member],
+    presences: &HashMap<String, PresenceInfo>,
+    dim: bool,
+) {
+    ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        ui.label(egui::RichText::new(title).font(bold(11.0)).color(MUTED));
+    });
+    ui.add_space(6.0);
+
+    for member in members {
+        member_row(ui, member, presences.get(&member.user.id), dim);
+        ui.add_space(4.0);
+    }
+}
+
+fn member_row(
+    ui: &mut egui::Ui,
+    member: &Member,
+    presence: Option<&PresenceInfo>,
+    dim: bool,
+) {
+    let status = presence
+        .map(|presence| presence.status.as_str())
+        .unwrap_or("offline");
+    let color = status_color(status);
+
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        let avatar = avatar_widget(ui, &member.user, 32.0);
+        let dot = avatar.rect.right_bottom() + egui::vec2(-4.0, -4.0);
+        ui.painter().circle_filled(dot, 5.5, SIDEBAR_BG);
+        ui.painter().circle_filled(dot, 4.0, color);
+        ui.add_space(8.0);
+
+        ui.vertical(|ui| {
+            ui.label(
+                egui::RichText::new(member.display_name()).color(if dim {
+                    MUTED
+                } else {
+                    egui::Color32::from_rgb(181, 186, 193)
+                }),
+            );
+            if let Some(activity) = presence.and_then(|presence| presence.activity.as_ref()) {
+                ui.label(
+                    egui::RichText::new(activity.as_str())
+                        .small()
+                        .color(DIM),
+                );
+            }
+        });
+    });
+}
+
+fn send_button(ui: &mut egui::Ui, enabled: bool) -> bool {    let size = 30.0;
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(size, size),
         if enabled {

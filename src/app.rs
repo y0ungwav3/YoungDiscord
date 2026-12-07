@@ -4,7 +4,13 @@ use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::discord::gateway::ClientCommand;
-use crate::discord::model::{Channel, GuildInfo, Member, Message, User};
+use crate::discord::model::{Channel, GuildInfo, Member, Message, Presence, User};
+
+#[derive(Debug, Clone)]
+pub struct PresenceInfo {
+    pub status: String,
+    pub activity: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct Guild {
@@ -14,6 +20,7 @@ pub struct Guild {
     pub channels: Vec<Channel>,
     pub members: Vec<Member>,
     pub members_loaded: bool,
+    pub presences: HashMap<String, PresenceInfo>,
     pub loaded: bool,
 }
 
@@ -40,6 +47,10 @@ pub enum AppEvent {
         guild_id: String,
         members: Vec<Member>,
     },
+    Presences {
+        guild_id: String,
+        presences: Vec<Presence>,
+    },
     History {
         channel_id: String,
         messages: Vec<Message>,
@@ -50,6 +61,13 @@ pub enum AppEvent {
     MessageDelete {
         channel_id: String,
         message_id: String,
+    },
+    Reaction {
+        channel_id: String,
+        message_id: String,
+        emoji: String,
+        add: bool,
+        user_id: String,
     },
     Typing {
         channel_id: String,
@@ -75,6 +93,8 @@ pub struct App {
     pub loading_history: bool,
     pub history_exhausted: bool,
     pub typing: Option<TypingState>,
+    /// Presences that arrived before the guild list.
+    pub pending_presences: HashMap<String, HashMap<String, PresenceInfo>>,
 }
 
 impl Default for App {
@@ -99,6 +119,7 @@ impl App {
             loading_history: false,
             history_exhausted: false,
             typing: None,
+            pending_presences: HashMap::new(),
         }
     }
 
@@ -234,6 +255,7 @@ impl App {
                             channels,
                             members: Vec::new(),
                             members_loaded: true,
+                            presences: HashMap::new(),
                             loaded: true,
                         },
                     );
@@ -272,6 +294,35 @@ impl App {
                 if let Some(guild) = self.guilds.iter_mut().find(|guild| guild.id == guild_id) {
                     guild.members = members;
                     guild.members_loaded = true;
+                }
+            }
+            AppEvent::Presences {
+                guild_id,
+                presences,
+            } => {
+                let mut updates = HashMap::new();
+                for presence in presences {
+                    let status = if presence.status.is_empty() {
+                        "offline".to_string()
+                    } else {
+                        presence.status.clone()
+                    };
+                    updates.insert(
+                        presence.user.id.clone(),
+                        PresenceInfo {
+                            status,
+                            activity: presence.activity_label(),
+                        },
+                    );
+                }
+
+                if let Some(guild) = self.guilds.iter_mut().find(|guild| guild.id == guild_id) {
+                    guild.presences.extend(updates);
+                } else {
+                    self.pending_presences
+                        .entry(guild_id)
+                        .or_default()
+                        .extend(updates);
                 }
             }
             AppEvent::History {
@@ -341,6 +392,66 @@ impl App {
                 }
                 self.messages.retain(|message| message.id != message_id);
             }
+            AppEvent::Reaction {
+                channel_id,
+                message_id,
+                emoji,
+                add,
+                user_id,
+            } => {
+                if self.current_channel.as_deref() != Some(channel_id.as_str()) {
+                    return;
+                }
+                let mine = user_id.is_empty()
+                    || self
+                        .user
+                        .as_ref()
+                        .map(|user| user.id == user_id)
+                        .unwrap_or(false);
+
+                let Some(message) = self
+                    .messages
+                    .iter_mut()
+                    .find(|message| message.id == message_id)
+                else {
+                    return;
+                };
+
+                if add {
+                    if let Some(reaction) = message
+                        .reactions
+                        .iter_mut()
+                        .find(|reaction| reaction.emoji.display() == emoji)
+                    {
+                        reaction.count += 1;
+                        if mine {
+                            reaction.me = true;
+                        }
+                    } else {
+                        message.reactions.push(crate::discord::model::Reaction {
+                            count: 1,
+                            me: mine,
+                            emoji: crate::discord::model::Emoji {
+                                id: None,
+                                name: Some(emoji),
+                            },
+                        });
+                    }
+                } else if let Some(index) = message
+                    .reactions
+                    .iter()
+                    .position(|reaction| reaction.emoji.display() == emoji)
+                {
+                    let reaction = &mut message.reactions[index];
+                    reaction.count = reaction.count.saturating_sub(1);
+                    if mine {
+                        reaction.me = false;
+                    }
+                    if reaction.count == 0 {
+                        message.reactions.remove(index);
+                    }
+                }
+            }
             AppEvent::Typing {
                 channel_id,
                 user_id,
@@ -394,12 +505,20 @@ impl App {
                     channels: Vec::new(),
                     members: Vec::new(),
                     members_loaded: false,
+                    presences: HashMap::new(),
                     loaded: false,
                 });
             }
         }
 
         self.guilds = merged;
+
+        for guild in &mut self.guilds {
+            if let Some(pending) = self.pending_presences.remove(&guild.id) {
+                guild.presences.extend(pending);
+            }
+        }
+
         self.status = "online".into();
 
         let preferred = self

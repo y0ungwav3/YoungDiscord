@@ -16,8 +16,9 @@ use crate::config::Config;
 use crate::debug;
 use crate::state::{self, SavedSession};
 
-/// Gateway intents: GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT
-const INTENTS: u64 = 1 | (1 << 9) | (1 << 12) | (1 << 15);
+/// Gateway intents: GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT | GUILD_PRESENCES
+const INTENTS: u64 = 1 | (1 << 8) | (1 << 9) | (1 << 12) | (1 << 15);
+const PRESENCE_INTENT: u64 = 1 << 8;
 const MESSAGE_CONTENT_INTENT: u64 = 1 << 15;
 
 type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, WsMessage>;
@@ -38,6 +39,12 @@ pub enum ClientCommand {
     DeleteMessage {
         channel_id: String,
         message_id: String,
+    },
+    ToggleReaction {
+        channel_id: String,
+        message_id: String,
+        emoji: String,
+        add: bool,
     },
 }
 
@@ -116,6 +123,16 @@ pub async fn run(
             }
             SessionOutcome::Retry => {}
             SessionOutcome::DisallowedIntents => {
+                if intents & PRESENCE_INTENT != 0 {
+                    debug::log("gateway: disallowed intents, dropping GUILD_PRESENCES and retrying");
+                    intents &= !PRESENCE_INTENT;
+                    resume = None;
+                    state::clear_session();
+                    let _ = ui_tx.send(AppEvent::Status(
+                        "presence intent is disabled for this app".into(),
+                    ));
+                    continue;
+                }
                 if intents & MESSAGE_CONTENT_INTENT != 0 {
                     debug::log("gateway: disallowed intents, dropping MESSAGE_CONTENT and retrying");
                     intents &= !MESSAGE_CONTENT_INTENT;
@@ -315,8 +332,14 @@ async fn drive_session(
                                         {
                                             if !guild.channels.is_empty() {
                                                 let _ = ui_tx.send(AppEvent::Channels {
-                                                    guild_id: guild.id,
+                                                    guild_id: guild.id.clone(),
                                                     channels: guild.channels,
+                                                });
+                                            }
+                                            if !guild.presences.is_empty() {
+                                                let _ = ui_tx.send(AppEvent::Presences {
+                                                    guild_id: guild.id,
+                                                    presences: guild.presences,
                                                 });
                                             }
                                         }
@@ -343,6 +366,28 @@ async fn drive_session(
                                                 channel_id: deleted.channel_id,
                                                 message_id: deleted.id,
                                             });
+                                        }
+                                    }
+                                    "PRESENCE_UPDATE" => {
+                                        if let Ok(presence) =
+                                            serde_json::from_value::<Presence>(data.clone())
+                                        {
+                                            if let Some(guild_id) = data["guild_id"].as_str() {
+                                                let _ = ui_tx.send(AppEvent::Presences {
+                                                    guild_id: guild_id.to_string(),
+                                                    presences: vec![presence],
+                                                });
+                                            }
+                                        }
+                                    }
+                                    "MESSAGE_REACTION_ADD" => {
+                                        if let Some(event) = reaction_event(data, true) {
+                                            let _ = ui_tx.send(event);
+                                        }
+                                    }
+                                    "MESSAGE_REACTION_REMOVE" => {
+                                        if let Some(event) = reaction_event(data, false) {
+                                            let _ = ui_tx.send(event);
                                         }
                                     }
                                     "TYPING_START" => {
@@ -468,8 +513,21 @@ fn reconnect(
     })
 }
 
-fn handle_command(command: ClientCommand, rest: &Rest, ui_tx: &UnboundedSender<AppEvent>) {
-    let rest = rest.clone();
+fn reaction_event(data: &Value, add: bool) -> Option<AppEvent> {
+    let channel_id = data["channel_id"].as_str()?.to_string();
+    let message_id = data["message_id"].as_str()?.to_string();
+    let user_id = data["user_id"].as_str()?.to_string();
+    let emoji: Emoji = serde_json::from_value(data["emoji"].clone()).ok()?;
+    Some(AppEvent::Reaction {
+        channel_id,
+        message_id,
+        emoji: emoji.display(),
+        add,
+        user_id,
+    })
+}
+
+fn handle_command(command: ClientCommand, rest: &Rest, ui_tx: &UnboundedSender<AppEvent>) {    let rest = rest.clone();
     let ui_tx = ui_tx.clone();
 
     tokio::spawn(async move {
@@ -563,6 +621,33 @@ fn handle_command(command: ClientCommand, rest: &Rest, ui_tx: &UnboundedSender<A
                     let _ = ui_tx.send(AppEvent::Error(format!("delete: {err:#}")));
                 }
             },
+            ClientCommand::ToggleReaction {
+                channel_id,
+                message_id,
+                emoji,
+                add,
+            } => {
+                let outcome = if add {
+                    rest.add_reaction(&channel_id, &message_id, &emoji).await
+                } else {
+                    rest.remove_reaction(&channel_id, &message_id, &emoji).await
+                };
+
+                match outcome {
+                    Ok(()) => {
+                        let _ = ui_tx.send(AppEvent::Reaction {
+                            channel_id,
+                            message_id,
+                            emoji,
+                            add,
+                            user_id: String::new(),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = ui_tx.send(AppEvent::Error(format!("reaction: {err:#}")));
+                    }
+                }
+            }
         }
     });
 }

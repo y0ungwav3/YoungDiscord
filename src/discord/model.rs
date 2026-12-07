@@ -48,6 +48,45 @@ pub struct Member {
     pub nick: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct PresenceUser {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Activity {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "type")]
+    pub kind: u8,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Presence {
+    pub user: PresenceUser,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub activities: Vec<Activity>,
+}
+
+impl Presence {
+    pub fn activity_label(&self) -> Option<String> {
+        let activity = self.activities.first()?;
+        if activity.name.is_empty() {
+            return None;
+        }
+        Some(match activity.kind {
+            0 => format!("Играет в {}", activity.name),
+            1 => format!("Стримит {}", activity.name),
+            2 => format!("Слушает {}", activity.name),
+            3 => format!("Смотрит {}", activity.name),
+            5 => format!("Соревнуется в {}", activity.name),
+            _ => activity.name.clone(),
+        })
+    }
+}
+
 impl Member {
     pub fn display_name(&self) -> String {
         self.nick
@@ -206,4 +245,6 @@ pub struct GuildPayload {
     pub name: Option<String>,
     #[serde(default)]
     pub channels: Vec<Channel>,
+    #[serde(default)]
+    pub presences: Vec<Presence>,
 }

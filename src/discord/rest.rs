@@ -177,14 +177,51 @@ impl Rest {
     }
 
     pub async fn delete_message(&self, channel_id: &str, message_id: &str) -> Result<()> {
+        self.empty(
+            Method::DELETE,
+            &format!("/channels/{channel_id}/messages/{message_id}"),
+        )
+        .await
+    }
+
+    pub async fn add_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<()> {
+        self.empty(
+            Method::PUT,
+            &format!(
+                "/channels/{channel_id}/messages/{message_id}/reactions/{}/@me",
+                encode_emoji(emoji)
+            ),
+        )
+        .await
+    }
+
+    pub async fn remove_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<()> {
+        self.empty(
+            Method::DELETE,
+            &format!(
+                "/channels/{channel_id}/messages/{message_id}/reactions/{}/@me",
+                encode_emoji(emoji)
+            ),
+        )
+        .await
+    }
+
+    async fn empty(&self, method: Method, path: &str) -> Result<()> {
         let response = self
-            .request(
-                Method::DELETE,
-                &format!("/channels/{channel_id}/messages/{message_id}"),
-            )
+            .request(method, path)
             .send()
             .await
-            .context("delete request to Discord failed")?;
+            .context("request to Discord failed")?;
 
         if response.status().is_success() {
             return Ok(());
@@ -192,7 +229,10 @@ impl Rest {
 
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        Err(anyhow!("Discord API returned {status}: {}", truncate(&body, 300)))
+        Err(anyhow!(
+            "Discord API returned {status}: {}",
+            truncate(&body, 300)
+        ))
     }
 }
 
@@ -204,8 +244,23 @@ fn retry_after_seconds(body: &str) -> Option<f32> {
         .map(|seconds| seconds as f32)
 }
 
-fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
+fn encode_emoji(emoji: &str) -> String {
+    if emoji.contains(':') {
+        return emoji.to_string();
+    }
+
+    let mut out = String::new();
+    for byte in emoji.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {    if text.chars().count() <= max_chars {
         return text.to_string();
     }
     let mut out: String = text.chars().take(max_chars).collect();
@@ -221,5 +276,12 @@ mod tests {
     fn parses_retry_after() {
         assert_eq!(retry_after_seconds(r#"{"retry_after": 0.75, "global": false}"#), Some(0.75));
         assert_eq!(retry_after_seconds("not json"), None);
+    }
+
+    #[test]
+    fn encodes_emoji_for_urls() {
+        assert_eq!(super::encode_emoji("👍"), "%F0%9F%91%8D");
+        assert_eq!(super::encode_emoji("name:123"), "name:123");
+        assert_eq!(super::encode_emoji("🔥x"), "%F0%9F%94%A5x");
     }
 }
