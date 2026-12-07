@@ -12,6 +12,7 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 use crate::app::AppEvent;
 use crate::debug;
+use super::audio;
 
 type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, WsMessage>;
 type WsStream = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
@@ -142,11 +143,9 @@ async fn session(
     let mode = modes
         .iter()
         .filter_map(|mode| mode.as_str())
-        .find(|mode| {
-            *mode == "aead_xchacha20_poly1305_rtpsize" || *mode == "xsalsa20_poly1305"
-        })
+        .find(|mode| *mode == "aead_xchacha20_poly1305_rtpsize")
         .or_else(|| modes.iter().filter_map(|mode| mode.as_str()).next())
-        .unwrap_or("xsalsa20_poly1305");
+        .unwrap_or("aead_xchacha20_poly1305_rtpsize");
 
     send_json(
         &mut sink,
@@ -164,8 +163,39 @@ async fn session(
     )
     .await?;
 
-    wait_for_session_description(&mut stream).await?;
+    let (mode, secret_key) = wait_for_session_description(&mut stream).await?;
     let _ = ui_tx.send(AppEvent::VoiceStatus("голос: подключено".into()));
+
+    let mut cipher = if mode == "aead_xchacha20_poly1305_rtpsize" {
+        audio::Cipher::new(&secret_key)
+    } else {
+        None
+    };
+
+    let mut encoder =
+        opus::Encoder::new(audio::SAMPLE_RATE, opus::Channels::Mono, opus::Application::Audio)
+            .ok();
+    let mut decoder =
+        opus::Decoder::new(audio::SAMPLE_RATE, opus::Channels::Mono).ok();
+    let mut capture = audio::start_capture();
+    let playback = audio::start_playback();
+    let mut rtp = audio::RtpSender::new(ssrc);
+    let mut udp_buffer = vec![0u8; 2048];
+
+    if cipher.is_none() {
+        debug::log(&format!(
+            "voice: audio disabled, unsupported transport mode `{mode}`"
+        ));
+    }
+
+    send_json(
+        &mut sink,
+        json!({
+            "op": 5,
+            "d": { "speaking": 1, "delay": 0, "ssrc": ssrc }
+        }),
+    )
+    .await?;
 
     let mut heartbeat = tokio::time::interval(Duration::from_millis(heartbeat_ms));
     heartbeat.tick().await;
@@ -208,6 +238,45 @@ async fn session(
                     _ => {}
                 }
             }
+            pcm = async {
+                match capture.as_mut() {
+                    Some(capture) => capture.frames.recv().await,
+                    None => std::future::pending::<Option<Vec<i16>>>().await,
+                }
+            } => {
+                if let Some(samples) = pcm {
+                    if let (Some(cipher), Some(encoder)) = (cipher.as_mut(), encoder.as_mut()) {
+                        let mut encoded = vec![0u8; 4000];
+                        if let Ok(len) = encoder.encode(&samples, &mut encoded) {
+                            let header = rtp.header();
+                            let mut packet = Vec::with_capacity(12 + len);
+                            packet.extend_from_slice(&header);
+                            packet.extend_from_slice(&encoded[..len]);
+                            if let Some(sealed) = cipher.encrypt(&packet) {
+                                let _ = udp.send(&sealed).await;
+                            }
+                        }
+                    }
+                }
+            }
+            received = udp.recv(&mut udp_buffer) => {
+                if let (Ok(read), Some(cipher), Some(decoder), Some(playback)) =
+                    (received, cipher.as_ref(), decoder.as_mut(), playback.as_ref())
+                {
+                    if read > 12 {
+                        if let Some(plain) = cipher.decrypt(&udp_buffer[..read]) {
+                            if let Some(aad_len) = audio::rtp_header_len(&plain) {
+                                let payload = &plain[aad_len..];
+                                let mut pcm = vec![0i16; 5760];
+                                if let Ok(len) = decoder.decode(payload, &mut pcm, false) {
+                                    pcm.truncate(len);
+                                    let _ = playback.frames.send(pcm);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -238,13 +307,28 @@ async fn wait_for_ready(stream: &mut WsStream) -> Result<(u32, String, u16, Vec<
     }
 }
 
-async fn wait_for_session_description(stream: &mut WsStream) -> Result<()> {
+async fn wait_for_session_description(stream: &mut WsStream) -> Result<(String, Vec<u8>)> {
     loop {
         let payload = read_json(stream)
             .await?
             .ok_or_else(|| anyhow!("voice gateway closed before SESSION_DESCRIPTION"))?;
         match payload["op"].as_u64().unwrap_or(0) {
-            4 => return Ok(()),
+            4 => {
+                let mode = payload["d"]["mode"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let secret_key = payload["d"]["secret_key"]
+                    .as_array()
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(|value| value.as_u64().map(|byte| byte as u8))
+                            .collect::<Vec<u8>>()
+                    })
+                    .unwrap_or_default();
+                return Ok((mode, secret_key));
+            }
             2 => continue,
             _ => {}
         }

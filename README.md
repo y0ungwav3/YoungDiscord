@@ -28,6 +28,10 @@ Discord **запрещает** сторонние клиенты и автома
 
 ## Сборка и запуск
 
+Нужны Rust stable и Visual Studio с компонентами C++ и CMake (через CMake
+собирается libopus). Если `cargo` не видит CMake, добавь в PATH:
+`...\Visual Studio\...\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin`.
+
 ```powershell
 cargo build --release
 .\target\release\lumen.exe
@@ -103,6 +107,16 @@ CLI-флаг `--demo` открывает интерфейс с тестовым�
 - пагинация истории по 50 сообщений при прокрутке вверх;
 - запоминание последнего сервера и канала (`state.json`);
 - REST с обработкой 429 (`retry_after`) и временных 5xx.
+
+## Голос
+
+- голосовые каналы в сайдбаре, участники и статусы mute/deafen в реальном времени;
+- вход и выход кликом по каналу, статус подключения в шапке;
+- сигналинг: `op 4`, voice-gateway v8, UDP hole punch, `SELECT_PROTOCOL`;
+- звук: Opus 48 кГц, RTP, шифрование `aead_xchacha20_poly1305_rtpsize`;
+- микрофон и динамики через `cpal`, кнопки mute/deafen.
+
+Пока не реализовано: DAVE (E2EE), шумоподавление, демонстрация экрана.
 
 ## Ограничения (v0.2)
 
