@@ -8,6 +8,7 @@ use crate::app::{App, AppEvent};
 use crate::config::Config;
 use crate::discord::gateway::{self, ClientCommand};
 use crate::discord::model::Message;
+use crate::discord::remote_auth::{self, RemoteAuthEvent};
 use crate::discord::rest::Rest;
 
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(88, 101, 242);
@@ -32,6 +33,12 @@ const AUTHOR_COLORS: [egui::Color32; 8] = [
     egui::Color32::from_rgb(235, 110, 190),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginMode {
+    Token,
+    Qr,
+}
+
 pub struct Gui {
     app: Option<App>,
     cmd_tx: Option<UnboundedSender<ClientCommand>>,
@@ -43,6 +50,10 @@ pub struct Gui {
     login_token: String,
     login_bot: bool,
     login_error: Option<String>,
+    login_mode: LoginMode,
+    qr_image: Option<Vec<Vec<bool>>>,
+    qr_status: String,
+    qr_rx: Option<UnboundedReceiver<RemoteAuthEvent>>,
 }
 
 impl Gui {
@@ -70,6 +81,10 @@ impl Gui {
             login_token: String::new(),
             login_bot: false,
             login_error: None,
+            login_mode: LoginMode::Token,
+            qr_image: None,
+            qr_status: String::new(),
+            qr_rx: None,
         };
 
         if let Some(config) = config {
@@ -79,6 +94,10 @@ impl Gui {
     }
 
     fn start(&mut self, config: Config) {
+        self.qr_rx = None;
+        self.qr_image = None;
+        self.qr_status.clear();
+
         match Rest::new(config.token.clone(), config.is_bot) {
             Ok(rest) => {
                 let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -117,6 +136,55 @@ impl Gui {
                 continue;
             };
             app.handle_event(event, tx);
+        }
+    }
+
+    fn start_qr_login(&mut self) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.runtime.spawn(remote_auth::run(tx));
+        self.qr_rx = Some(rx);
+        self.qr_image = None;
+        self.qr_status = "Генерирую QR-код…".to_string();
+        self.login_mode = LoginMode::Qr;
+        self.login_error = None;
+    }
+
+    fn drain_qr(&mut self) {
+        let mut events = Vec::new();
+        if let Some(rx) = self.qr_rx.as_mut() {
+            while let Ok(event) = rx.try_recv() {
+                events.push(event);
+            }
+        }
+
+        for event in events {
+            match event {
+                RemoteAuthEvent::Qr(url) => {
+                    self.qr_image = qr_matrix(&url);
+                    self.qr_status = "Отсканируйте код в приложении Discord".to_string();
+                }
+                RemoteAuthEvent::Scanned { username } => {
+                    self.qr_status =
+                        format!("Сканировано: {username}. Подтвердите вход на телефоне…");
+                }
+                RemoteAuthEvent::Token(token) => {
+                    if let Err(err) = crate::config::store_token(&token) {
+                        crate::debug::log(&format!("could not save the QR token: {err:#}"));
+                    }
+                    self.qr_rx = None;
+                    self.qr_image = None;
+                    self.qr_status.clear();
+                    self.start(Config {
+                        token,
+                        is_bot: false,
+                    });
+                }
+                RemoteAuthEvent::Cancelled(reason) => {
+                    self.qr_rx = None;
+                    self.qr_image = None;
+                    self.qr_status = format!("QR-вход не удался: {reason}");
+                }
+            }
         }
     }
 
@@ -364,7 +432,7 @@ impl Gui {
     fn login_ui(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space((ui.available_height() * 0.16).max(20.0));
+                ui.add_space((ui.available_height() * 0.10).max(16.0));
                 ui.label(
                     egui::RichText::new("YoungDiscord")
                         .size(36.0)
@@ -372,29 +440,52 @@ impl Gui {
                         .color(ACCENT),
                 );
                 ui.label(egui::RichText::new("Rust GUI client for Discord").color(MUTED));
-                ui.add_space(30.0);
+                ui.add_space(20.0);
 
-                ui.label(egui::RichText::new("Discord token").small().color(MUTED));
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.login_token)
-                        .password(true)
-                        .desired_width(460.0)
-                        .hint_text("вставьте токен"),
-                );
-                ui.add_space(6.0);
-                ui.checkbox(&mut self.login_bot, "Это токен бота");
-                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(self.login_mode == LoginMode::Token, "Токен")
+                        .clicked()
+                    {
+                        self.login_mode = LoginMode::Token;
+                    }
+                    if ui
+                        .selectable_label(self.login_mode == LoginMode::Qr, "QR-код")
+                        .clicked()
+                    {
+                        if self.login_mode != LoginMode::Qr {
+                            self.start_qr_login();
+                        }
+                    }
+                });
+                ui.add_space(18.0);
 
-                let clicked = ui
-                    .add(egui::Button::new(
-                        egui::RichText::new("Подключиться").size(16.0),
-                    ))
-                    .clicked();
-                let enter = response.lost_focus()
-                    && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                match self.login_mode {
+                    LoginMode::Token => {
+                        ui.label(egui::RichText::new("Discord token").small().color(MUTED));
+                        let response = ui.add(
+                            egui::TextEdit::singleline(&mut self.login_token)
+                                .password(true)
+                                .desired_width(460.0)
+                                .hint_text("вставьте токен"),
+                        );
+                        ui.add_space(6.0);
+                        ui.checkbox(&mut self.login_bot, "Это токен бота");
+                        ui.add_space(12.0);
 
-                if clicked || enter {
-                    self.submit_login();
+                        let clicked = ui
+                            .add(egui::Button::new(
+                                egui::RichText::new("Подключиться").size(16.0),
+                            ))
+                            .clicked();
+                        let enter = response.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter));
+
+                        if clicked || enter {
+                            self.submit_login();
+                        }
+                    }
+                    LoginMode::Qr => self.qr_login_ui(ui),
                 }
 
                 if let Some(error) = &self.login_error {
@@ -406,7 +497,7 @@ impl Gui {
                 ui.label(
                     egui::RichText::new(
                         "Токен хранится в Windows Credential Manager.\n\
-                         Сторонние клиенты и user-токены нарушают ToS Discord — используйте токен бота.",
+                         Сторонние клиенты и user-токены нарушают ToS Discord — используйте на свой риск.",
                     )
                     .small()
                     .color(DIM),
@@ -414,11 +505,52 @@ impl Gui {
             });
         });
     }
+
+    fn qr_login_ui(&mut self, ui: &mut egui::Ui) {
+        if self.qr_rx.is_none() && self.qr_image.is_none() && self.qr_status.is_empty() {
+            self.start_qr_login();
+        }
+
+        match &self.qr_image {
+            Some(matrix) => {
+                ui.add_space(4.0);
+                draw_qr(ui, matrix);
+            }
+            None => {
+                ui.add_space(80.0);
+                ui.spinner();
+                ui.add_space(80.0);
+            }
+        }
+
+        ui.add_space(10.0);
+        let status = if self.qr_status.is_empty() {
+            "Готовлю QR-код…"
+        } else {
+            self.qr_status.as_str()
+        };
+        ui.label(egui::RichText::new(status).color(MUTED));
+
+        ui.add_space(8.0);
+        if ui.button("Обновить QR-код").clicked() {
+            self.start_qr_login();
+        }
+
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(
+                "Откройте Discord на телефоне и наведите сканер QR-кода на картинку.",
+            )
+            .small()
+            .color(DIM),
+        );
+    }
 }
 
 impl eframe::App for Gui {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.drain_qr();
 
         if self.app.is_none() {
             self.login_ui(ui);
@@ -568,9 +700,47 @@ fn truncate_chars(text: &str, max: usize) -> String {
     out
 }
 
+fn qr_matrix(url: &str) -> Option<Vec<Vec<bool>>> {
+    let code = qrcode::QrCode::new(url.as_bytes()).ok()?;
+    let width = code.width();
+    let colors = code.to_colors();
+    Some(
+        colors
+            .chunks(width)
+            .map(|row| {
+                row.iter()
+                    .map(|color| *color == qrcode::Color::Dark)
+                    .collect()
+            })
+            .collect(),
+    )
+}
+
+fn draw_qr(ui: &mut egui::Ui, modules: &[Vec<bool>]) {
+    let size = 240.0;
+    let cells = modules.len().max(1) as f32;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::ZERO, egui::Color32::WHITE);
+
+    let cell = size / cells;
+    for (y, row) in modules.iter().enumerate() {
+        for (x, dark) in row.iter().enumerate() {
+            if *dark {
+                let min = rect.min + egui::vec2(x as f32 * cell, y as f32 * cell);
+                painter.rect_filled(
+                    egui::Rect::from_min_size(min, egui::vec2(cell, cell)),
+                    egui::CornerRadius::ZERO,
+                    egui::Color32::BLACK,
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{human_size, snippet, truncate_chars};
+    use super::{human_size, qr_matrix, snippet, truncate_chars};
 
     #[test]
     fn formats_attachment_sizes() {
@@ -588,5 +758,12 @@ mod tests {
     fn truncates_long_text() {
         assert_eq!(truncate_chars("abcdefghij", 4), "abc…");
         assert_eq!(truncate_chars("abc", 4), "abc");
+    }
+
+    #[test]
+    fn builds_a_square_qr_matrix() {
+        let matrix = qr_matrix("https://discord.com/ra/abcdef").expect("qr matrix");
+        assert!(matrix.len() >= 21, "too small: {}", matrix.len());
+        assert!(matrix.iter().all(|row| row.len() == matrix.len()));
     }
 }
