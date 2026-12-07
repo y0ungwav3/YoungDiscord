@@ -1770,6 +1770,52 @@ fn draw_message(
         }
     });
 
+    if ui.rect_contains_pointer(rect) {
+        let bar_pos = egui::pos2(rect.right() - 108.0, rect.top() + 2.0);
+        egui::Area::new(egui::Id::unique(("msg_actions", message.id.as_str())))
+            .order(egui::Order::Foreground)
+            .fixed_pos(bar_pos)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::default()
+                    .fill(egui::Color32::from_rgb(43, 45, 49))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(2))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.horizontal(|ui| {
+                            if ui.small_button("👍").on_hover_text("Реакция").clicked() {
+                                actions.push(ChatAction::React {
+                                    message_id: message.id.clone(),
+                                    emoji: "👍".into(),
+                                });
+                            }
+                            if ui.small_button("↩").on_hover_text("Ответить").clicked() {
+                                let snippet_text = if message.content.is_empty() {
+                                    "вложение".to_string()
+                                } else {
+                                    snippet(&message.content, 80)
+                                };
+                                actions.push(ChatAction::Reply(ReplyTarget {
+                                    message_id: message.id.clone(),
+                                    author: message.author.display_name(),
+                                    snippet: snippet_text,
+                                }));
+                            }
+                            if me == Some(message.author.id.as_str())
+                                && ui
+                                    .small_button("🗑")
+                                    .on_hover_text("Удалить")
+                                    .clicked()
+                            {
+                                actions.push(ChatAction::Delete {
+                                    message_id: message.id.clone(),
+                                });
+                            }
+                        });
+                    });
+            });
+    }
+
     ui.add_space(if compact { 2.0 } else { 8.0 });
 }
 
